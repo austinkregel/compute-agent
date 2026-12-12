@@ -69,12 +69,19 @@ func (i Info) check() error {
 		return fmt.Errorf("invalid session %q", i.Session)
 	case i.Owner == "":
 		return errors.New("a terminal needs an owner")
-	case i.Account == "":
+	}
+	return CheckAccount(i.Account)
+}
+
+// CheckAccount tells whether a name can be an account's. Whether there is such an account is
+// for login to say.
+func CheckAccount(name string) error {
+	switch {
+	case name == "":
 		return errors.New("a terminal needs an account")
-	// login must not take the name for an option. Whether the account exists is for login
-	// to say, after the password.
-	case strings.HasPrefix(i.Account, "-"), !utf8.ValidString(i.Account), strings.ContainsFunc(i.Account, unicode.IsControl):
-		return fmt.Errorf("invalid account %q", i.Account)
+	// login must not take the name for an option.
+	case strings.HasPrefix(name, "-"), !utf8.ValidString(name), strings.ContainsFunc(name, unicode.IsControl):
+		return fmt.Errorf("invalid account %q", name)
 	}
 	return nil
 }

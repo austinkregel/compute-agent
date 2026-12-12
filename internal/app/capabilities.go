@@ -176,7 +176,8 @@ func (fileCap) Probe(ctx context.Context) capability.Info {
 // loginCap tells whether a terminal can be opened on the system's login program, so that a
 // client never asks an agent that would open its own shell instead.
 type loginCap struct {
-	available func() error
+	available    func() error
+	passwordless []string
 }
 
 func (loginCap) Name() string  { return "login" }
@@ -186,5 +187,10 @@ func (l loginCap) Probe(ctx context.Context) capability.Info {
 	if err := l.available(); err != nil {
 		return capability.Info{State: capability.StateUnavailable, Detail: err.Error()}
 	}
-	return capability.Info{State: capability.StateEnabled, Features: []string{"attach", "list"}}
+	info := capability.Info{State: capability.StateEnabled, Features: []string{"attach", "list"}}
+	if len(l.passwordless) > 0 {
+		// So that a client doesn't tell people to expect a question for the password.
+		info.Meta = map[string]any{"passwordless": l.passwordless}
+	}
+	return info
 }

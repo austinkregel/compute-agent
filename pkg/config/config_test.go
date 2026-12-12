@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 )
 
@@ -467,5 +468,38 @@ func TestUpdateChecksEnabled(t *testing.T) {
 	c.UpdateCheckEnabled = &tr
 	if !c.UpdateChecksEnabled() {
 		t.Fatalf("expected UpdateChecksEnabled=true when UpdateCheckEnabled is true")
+	}
+}
+
+func TestLoad_Passwordless(t *testing.T) {
+	load := func(t *testing.T, shell string) ([]string, error) {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "config.json")
+		data := `{"clientId": "a", "serverUrl": "https://example.com", "authToken": "t", "shell": ` + shell + `}`
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			return nil, err
+		}
+		return cfg.Shell.Passwordless, nil
+	}
+
+	if got, err := load(t, `{}`); err != nil || len(got) != 0 {
+		t.Errorf("by default: %q, %v", got, err)
+	}
+	if got, err := load(t, `{"passwordless": ["root"]}`); err != nil || !slices.Equal(got, []string{"root"}) {
+		t.Errorf("from the file: %q, %v", got, err)
+	}
+	// What can't be an account's name would never match one, and nobody would know why.
+	for _, wrong := range []string{`[""]`, `["-f"]`, `["*"]`, `["ro*"]`, `"root"`, `true`} {
+		if got, err := load(t, `{"passwordless": `+wrong+`}`); err == nil {
+			t.Errorf("%s was taken as %q", wrong, got)
+		}
+	}
+	t.Setenv("AGENT_LOGIN_PASSWORDLESS", "root, ada")
+	if got, err := load(t, `{"passwordless": ["grace"]}`); err != nil || !slices.Equal(got, []string{"root", "ada"}) {
+		t.Errorf("from the environment: %q, %v", got, err)
 	}
 }

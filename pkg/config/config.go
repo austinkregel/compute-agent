@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+
+	"github.com/austinkregel/compute-agent/pkg/terminal"
 )
 
 // Config captures all runtime knobs for the Go agent.
@@ -278,6 +280,11 @@ type ShellConfig struct {
 	// request names. It also needs admin.enableShell and an agent running as root. They
 	// have no idle timeout, and outlive the agent. Defaults to true.
 	Login bool `json:"login"`
+
+	// Passwordless names the accounts whose login terminals open without asking for the
+	// password. Whoever may open terminals through the control plane gets into these, as
+	// they do into the agent's own shell. Defaults to none.
+	Passwordless []string `json:"passwordless"`
 }
 
 // DefaultPath returns the config path honoring CLIENT_CONFIG_PATH.
@@ -320,6 +327,14 @@ func (c *Config) Validate() error {
 		return errors.New("serverUrl is required")
 	case strings.TrimSpace(c.AuthToken) == "":
 		return errors.New("authToken is required")
+	}
+	for _, account := range c.Shell.Passwordless {
+		if err := terminal.CheckAccount(account); err != nil {
+			return fmt.Errorf("shell.passwordless: %w", err)
+		}
+		if strings.Contains(account, "*") {
+			return fmt.Errorf("shell.passwordless: %q is a pattern; it takes the names of accounts", account)
+		}
 	}
 	return nil
 }
@@ -480,6 +495,12 @@ func (c *Config) applyEnvOverrides() {
 	if v := os.Getenv("AGENT_LOGIN_ENABLED"); v != "" {
 		if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
 			c.Shell.Login = b
+		}
+	}
+	if v := os.Getenv("AGENT_LOGIN_PASSWORDLESS"); v != "" {
+		c.Shell.Passwordless = strings.Split(v, ",")
+		for i, account := range c.Shell.Passwordless {
+			c.Shell.Passwordless[i] = strings.TrimSpace(account)
 		}
 	}
 	if v := os.Getenv("AGENT_DOCKER_SOCKET"); v != "" {
