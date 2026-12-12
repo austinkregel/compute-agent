@@ -207,7 +207,7 @@ func (k *keeper) run() {
 	case <-stopped:
 	case <-time.After(endedGrace):
 	}
-	k.listener.Close() // also removes the socket
+	k.listener.Close() // also removes the socket; does nothing if follow has done it
 }
 
 // close hangs up, so that the program can end in order, and login can close the account's
@@ -354,7 +354,11 @@ func (k *keeper) follow(at int64, send func(keeperMessage) error, gone <-chan st
 			}
 		case e != nil:
 			if send(keeperMessage{Ended: e}) == nil {
-				k.seenOnce.Do(func() { close(k.seen) })
+				k.seenOnce.Do(func() {
+					// Before hanging up, which tells the agent that nobody can attach any more.
+					k.listener.Close()
+					close(k.seen)
+				})
 			}
 			return
 		default:

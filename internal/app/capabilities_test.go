@@ -136,7 +136,11 @@ func TestLoginCap_Probe(t *testing.T) {
 		t.Errorf("got %+v", info)
 	}
 	info = loginCap{available: func() error { return nil }}.Probe(context.Background())
-	if info.State != capability.StateEnabled {
+	if info.State != capability.StateEnabled || info.Meta != nil {
+		t.Errorf("got %+v", info)
+	}
+	info = loginCap{available: func() error { return nil }, passwordless: []string{"root"}}.Probe(context.Background())
+	if got, _ := info.Meta["passwordless"].([]string); len(got) != 1 || got[0] != "root" {
 		t.Errorf("got %+v", info)
 	}
 }

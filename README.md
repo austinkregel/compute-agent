@@ -139,7 +139,8 @@ The agent reads JSON configuration (default `agent-config.json`, override with `
     "command": "/bin/bash",
     "args": ["-l"],
     "idleTimeoutSec": 60,
-    "login": true
+    "login": true,
+    "passwordless": []
   },
   "dirBrowse": {
     "allowedRoots": [],
@@ -165,6 +166,7 @@ Environment overrides:
 | `ADMIN_ALLOWED_COMMANDS` | comma-separated allow list |
 | `AGENT_SKIP_TLS_VERIFY` | `true/false` to bypass TLS verification (dev only) |
 | `AGENT_LOGIN_ENABLED` | `true/false`, whether login terminals are offered (the container image sets `false`) |
+| `AGENT_LOGIN_PASSWORDLESS` | comma-separated accounts whose login terminals open without a password |
 | `OHM_PORT` | override OpenHardwareMonitor HTTP port (Windows thermal) |
 | `CLIENT_CONFIG_PATH` | alternate config path (also `--config`) |
 
@@ -202,6 +204,16 @@ program for that account, as a text console does. `login` asks for the password 
 the account's session. The agent never falls back to its own shell: where it can't do this
 it says so, in the `login` capability and in the `shell_closed` it answers with. It needs
 `admin.enableShell`, `shell.login` (on by default) and an agent running as root.
+
+Some accounts have no password, such as root on many servers, and then nobody can answer
+`login`. Name those in `shell.passwordless`, for example `["root"]`: the agent then starts
+`login -f`, as a text console does that logs in by itself. The rest stays the same: it is
+still the account's own login session. The control plane's sign-in is all that protects these
+accounts, so leave out any that its administrators shouldn't get into. They can already get
+into the account the agent runs as, through its own shell. The list is empty by
+default and read only from this machine's own config, and the agent logs who opened what. An
+entry that can't be an account's name stops the agent from starting. The `login` capability
+names the accounts in `meta.passwordless`.
 
 Each one is held by a process of its own, started as `compute-agent keep-terminal`, which
 systemd sees as `compute-agent-terminal-<session>.scope`. So what runs in it, an OS update

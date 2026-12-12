@@ -189,6 +189,28 @@ func TestOpen_RunsLoginForTheAccount(t *testing.T) {
 	}
 }
 
+// Only for the accounts that are named does login not ask.
+func TestOpen_Passwordless(t *testing.T) {
+	for account, want := range map[string]string{
+		"root":  "args=3 -f -- root\r\n",
+		"ada":   "args=2 -- ada\r\n",
+		"Root":  "args=2 -- Root\r\n",
+		"root ": "args=2 -- root \r\n",
+	} {
+		t.Run(account, func(t *testing.T) {
+			m, s := newAgent(t, `echo "args=$# $*"`)
+			m.passwordless = []string{"root"}
+			if err := m.Open(Info{Session: one, Owner: "ada", Account: account}); err != nil {
+				t.Fatal(err)
+			}
+			s.waitEnded(t)
+			if text, _ := s.at(); text != want {
+				t.Errorf("got %q, want %q", text, want)
+			}
+		})
+	}
+}
+
 func TestOpen_Refuses(t *testing.T) {
 	for name, info := range map[string]Info{
 		"no account":          {Session: one, Owner: "ada"},

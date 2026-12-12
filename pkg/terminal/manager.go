@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -34,9 +35,10 @@ type Callbacks struct {
 
 // Manager is the agent's side: it starts keepers and connects to them.
 type Manager struct {
-	dir       string
-	callbacks Callbacks
-	findLogin func() (string, error)
+	dir          string
+	callbacks    Callbacks
+	findLogin    func() (string, error)
+	passwordless []string
 
 	mu       sync.Mutex
 	attached map[string]*attachment
@@ -48,18 +50,21 @@ type attachment struct {
 }
 
 // NewManager returns a manager for the terminals in the machine's run directory, which is
-// emptied when the machine starts, as their keepers are.
-func NewManager(enabled bool, callbacks Callbacks) *Manager {
+// emptied when the machine starts, as their keepers are. It opens the passwordless accounts
+// without their password.
+func NewManager(enabled bool, passwordless []string, callbacks Callbacks) *Manager {
 	dir := "/run/compute-agent/terminals"
 	if runtime.GOOS == "darwin" {
 		dir = "/var/run/compute-agent/terminals"
 	}
-	return newManager(dir, callbacks, func() (string, error) {
+	m := newManager(dir, callbacks, func() (string, error) {
 		if !enabled {
 			return "", errors.New("login terminals disabled by config")
 		}
 		return FindLogin(runtime.GOOS, os.Geteuid(), exec.LookPath)
 	})
+	m.passwordless = passwordless
+	return m
 }
 
 func newManager(dir string, callbacks Callbacks, findLogin func() (string, error)) *Manager {
@@ -72,8 +77,14 @@ func (m *Manager) Available() error {
 	return err
 }
 
+// Passwordless tells whether an account is opened without its password.
+func (m *Manager) Passwordless(account string) bool {
+	return slices.Contains(m.passwordless, account)
+}
+
 // Open starts a terminal on the system's login program and attaches to it. login asks for
-// the password and opens the account's session: the agent vouches for nobody.
+// the password and opens the account's session. Only for the passwordless accounts does the
+// agent vouch, with the option that getty uses to log in by itself.
 func (m *Manager) Open(info Info) error {
 	login, err := m.findLogin()
 	if err != nil {
@@ -90,10 +101,14 @@ func (m *Manager) Open(info Info) error {
 	if err := os.Chmod(m.dir, 0o700); err != nil {
 		return err
 	}
+	program := []string{login}
+	if m.Passwordless(info.Account) {
+		program = append(program, "-f")
+	}
 	if err := launch(spec{
 		Info:    info,
 		Socket:  socketPath(m.dir, info.Session),
-		Program: []string{login, "--", info.Account},
+		Program: append(program, "--", info.Account),
 	}); err != nil {
 		return err
 	}
@@ -178,6 +193,10 @@ func (m *Manager) follow(info Info, a *attachment, messages *json.Decoder) {
 		case len(msg.Output) > 0:
 			err = m.callbacks.Output(info.Session, msg.Output, msg.Offset)
 		case msg.Ended != nil:
+			// The keeper hangs up once nobody can attach any more. Until then the news would
+			// be early: whoever acts on it could still find the terminal there.
+			_ = a.conn.SetReadDeadline(time.Now().Add(dialTimeout))
+			_, _ = io.Copy(io.Discard, a.conn)
 			m.callbacks.Ended(info.Session, msg.Ended.Code, msg.Ended.Reason)
 			return
 		}

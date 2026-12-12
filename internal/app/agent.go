@@ -124,7 +124,7 @@ func New(cfg *config.Config, log *logging.Logger) (*Agent, error) {
 		OnClosed: agent.emitShellClosed,
 	})
 
-	agent.terminals = terminal.NewManager(cfg.Admin.EnableShell && cfg.Shell.Login, terminal.Callbacks{
+	agent.terminals = terminal.NewManager(cfg.Admin.EnableShell && cfg.Shell.Login, cfg.Shell.Passwordless, terminal.Callbacks{
 		Attached: agent.emitTerminalAttached,
 		Output:   agent.emitTerminalOutput,
 		Ended:    agent.emitShellClosed,
@@ -219,7 +219,7 @@ func New(cfg *config.Config, log *logging.Logger) (*Agent, error) {
 	agent.caps.Register(batteryCap{})
 	agent.caps.Register(thermalCap{})
 	agent.caps.Register(fileCap{})
-	agent.caps.Register(loginCap{available: agent.terminals.Available})
+	agent.caps.Register(loginCap{available: agent.terminals.Available, passwordless: cfg.Shell.Passwordless})
 
 	// Wire the Android companion app bridge if enabled (phone-class agents only).
 	if cfg.Telephony.Enabled {
@@ -517,6 +517,8 @@ func (a *Agent) handleShellStart(msg transport.ShellStart) {
 	if msg.User != "" {
 		// Never the agent's own shell instead: that one may be root's.
 		info := terminal.Info{Session: msg.Session, Owner: msg.Actor, Account: msg.User}
+		a.log.Info("opening a login terminal", "session", msg.Session, "account", msg.User,
+			"actor", msg.Actor, "passwordless", a.terminals.Passwordless(msg.User))
 		if err := a.terminals.Open(info); err != nil {
 			a.emitShellClosed(msg.Session, 1, err.Error())
 		}
