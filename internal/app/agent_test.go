@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/austinkregel/compute-agent/pkg/config"
 	"github.com/austinkregel/compute-agent/pkg/logging"
@@ -201,6 +202,44 @@ func TestHandleShellStart(t *testing.T) {
 
 	// Clean up
 	agent.handleShellClose(transport.ShellClose{Session: "session-1"})
+}
+
+// Asked for an account, the agent opens login or nothing: its own shell may be root's.
+func TestHandleShellStart_NeverFallsBackFromLogin(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell test not portable to windows")
+	}
+	ran := filepath.Join(t.TempDir(), "ran")
+	cfg := &config.Config{
+		ClientID:  "test-client",
+		ServerURL: "https://example.com",
+		AuthToken: "test-token",
+		Admin:     config.AdminConfig{EnableShell: true, MaxConcurrent: 1},
+		Shell:     config.ShellConfig{Command: "/bin/sh", Args: []string{"-c", "touch '" + ran + "'"}, Login: false},
+	}
+	log, _ := logging.New(logging.Options{Level: "error"})
+	agent, err := New(cfg, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := func() bool {
+		for range 100 {
+			if _, err := os.Stat(ran); err == nil {
+				return true
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		return false
+	}
+
+	agent.handleShellStart(transport.ShellStart{Session: "session-1", User: "ada", Actor: "ada-sub"})
+	if started() {
+		t.Fatal("it opened the agent's own shell")
+	}
+	agent.handleShellStart(transport.ShellStart{Session: "session-2"})
+	if !started() {
+		t.Fatal("a plain shell no longer starts, so the check above shows nothing")
+	}
 }
 
 func TestHandleShellInput(t *testing.T) {

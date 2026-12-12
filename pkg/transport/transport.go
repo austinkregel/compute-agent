@@ -55,8 +55,12 @@ type Config struct {
 // Handlers capture callbacks for server-originated events.
 type Handlers struct {
 	Hello           func()
+	Disconnected    func() // the connection has ended; another may follow
 	AdminRun        func(AdminCommand)
 	ShellStart      func(ShellStart)
+	ShellAttach     func(ShellAttach)
+	ShellDetach     func(ShellDetach)
+	ShellList       func(ShellList)
 	ShellInput      func(ShellInput)
 	ShellResize     func(ShellResize)
 	ShellClose      func(ShellClose)
@@ -134,6 +138,29 @@ type CommandSpec struct {
 // ShellStart represents an interactive shell start request.
 type ShellStart struct {
 	Session string `json:"session"`
+	// User is the account to log in to, through the system's login program, in a terminal
+	// that outlives the connection. Empty for the configured shell, as the agent's own user.
+	User string `json:"user,omitempty"`
+	// Actor is who asks, as the control plane vouches for in the signed command.
+	Actor string `json:"_actor,omitempty"`
+}
+
+// ShellAttach asks to go on with a login terminal, from an offset in its output on.
+type ShellAttach struct {
+	Session string `json:"session"`
+	Offset  int64  `json:"offset"`
+	Actor   string `json:"_actor,omitempty"`
+}
+
+// ShellDetach lets go of a login terminal, which goes on.
+type ShellDetach struct {
+	Session string `json:"session"`
+}
+
+// ShellList asks for the actor's login terminals.
+type ShellList struct {
+	RequestID string `json:"requestId"`
+	Actor     string `json:"_actor,omitempty"`
 }
 
 // ShellInput bytes destined for the PTY stdIn.
@@ -701,6 +728,9 @@ func (c *Client) connectOnce(ctx context.Context) error {
 	c.setConn(nil)
 	c.lastTraffic.Store(0)
 	conn.Close(websocket.StatusNormalClosure, "closing")
+	if c.handlers.Disconnected != nil {
+		c.handlers.Disconnected()
+	}
 
 	return err
 }
@@ -972,6 +1002,36 @@ func (c *Client) dispatchSignedCommand(event string, payload json.RawMessage) {
 		}
 		if c.handlers.ShellStart != nil {
 			c.handlers.ShellStart(msg)
+		}
+
+	case "shell_attach":
+		var msg ShellAttach
+		if err := json.Unmarshal(payload, &msg); err != nil {
+			c.log.Error("failed to unmarshal shell_attach payload", "error", err)
+			return
+		}
+		if c.handlers.ShellAttach != nil {
+			c.handlers.ShellAttach(msg)
+		}
+
+	case "shell_detach":
+		var msg ShellDetach
+		if err := json.Unmarshal(payload, &msg); err != nil {
+			c.log.Error("failed to unmarshal shell_detach payload", "error", err)
+			return
+		}
+		if c.handlers.ShellDetach != nil {
+			c.handlers.ShellDetach(msg)
+		}
+
+	case "shell_list":
+		var msg ShellList
+		if err := json.Unmarshal(payload, &msg); err != nil {
+			c.log.Error("failed to unmarshal shell_list payload", "error", err)
+			return
+		}
+		if c.handlers.ShellList != nil {
+			c.handlers.ShellList(msg)
 		}
 
 	case "shell_input":

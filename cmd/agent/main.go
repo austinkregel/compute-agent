@@ -12,6 +12,7 @@ import (
 	"github.com/austinkregel/compute-agent/internal/app"
 	"github.com/austinkregel/compute-agent/pkg/config"
 	"github.com/austinkregel/compute-agent/pkg/logging"
+	"github.com/austinkregel/compute-agent/pkg/terminal"
 	"github.com/austinkregel/compute-agent/pkg/version"
 )
 
@@ -41,6 +42,11 @@ func handleVersionFlag(showVersion bool) bool {
 }
 
 func main() {
+	// The agent starts itself this way to hold a login terminal (see pkg/terminal).
+	if len(os.Args) > 1 && os.Args[1] == terminal.Command {
+		os.Exit(terminal.Main(os.Args[2:]))
+	}
+
 	// compute-agent service install|uninstall|start|stop|status [--config PATH]
 	if len(os.Args) > 1 && os.Args[1] == "service" {
 		os.Exit(runServiceCommand(os.Args[2:]))

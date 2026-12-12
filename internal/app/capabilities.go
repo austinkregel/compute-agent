@@ -172,3 +172,19 @@ func (fileCap) Dynamic() bool { return false }
 func (fileCap) Probe(ctx context.Context) capability.Info {
 	return capability.Info{State: capability.StateEnabled, Features: []string{"range"}}
 }
+
+// loginCap tells whether a terminal can be opened on the system's login program, so that a
+// client never asks an agent that would open its own shell instead.
+type loginCap struct {
+	available func() error
+}
+
+func (loginCap) Name() string  { return "login" }
+func (loginCap) Dynamic() bool { return false }
+
+func (l loginCap) Probe(ctx context.Context) capability.Info {
+	if err := l.available(); err != nil {
+		return capability.Info{State: capability.StateUnavailable, Detail: err.Error()}
+	}
+	return capability.Info{State: capability.StateEnabled, Features: []string{"attach", "list"}}
+}

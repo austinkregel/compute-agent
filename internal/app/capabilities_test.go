@@ -129,3 +129,14 @@ func TestFileCap_Probe(t *testing.T) {
 		t.Errorf("features = %v, want to include %q", info.Features, "range")
 	}
 }
+
+func TestLoginCap_Probe(t *testing.T) {
+	info := loginCap{available: func() error { return errors.New("not root") }}.Probe(context.Background())
+	if info.State != capability.StateUnavailable || info.Detail != "not root" {
+		t.Errorf("got %+v", info)
+	}
+	info = loginCap{available: func() error { return nil }}.Probe(context.Background())
+	if info.State != capability.StateEnabled {
+		t.Errorf("got %+v", info)
+	}
+}

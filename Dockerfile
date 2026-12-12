@@ -43,9 +43,12 @@ FROM alpine:3.20 AS runtime
 # tzdata, ca-certificates — correct timestamps and TLS to the control plane
 RUN apk add --no-cache bash ca-certificates jq tzdata
 
+# A login terminal here would log in to the container, which has none of the
+# machine's accounts.
 ENV CLIENT_CONFIG_PATH=/data/agent-config.json \
     LOG_FILE=/data/agent.log \
-    TZ=UTC
+    TZ=UTC \
+    AGENT_LOGIN_ENABLED=false
 
 COPY --from=build /out/compute-agent /usr/local/bin/compute-agent
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh

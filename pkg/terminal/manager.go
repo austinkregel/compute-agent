@@ -1,0 +1,298 @@
+package terminal
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// dialTimeout bounds everything asked of a keeper: it is on this machine, and quick.
+const dialTimeout = 5 * time.Second
+
+// Callbacks tell what happens in the terminals that are attached.
+type Callbacks struct {
+	// Attached says from which offset on output follows. When that isn't the offset asked
+	// for, what lies between is forgotten.
+	Attached func(info Info, offset int64) error
+	// Output passes on whole characters, and the offset after them. After an error nothing
+	// more is sent: the terminal goes on, to be attached again from the last offset.
+	Output func(session string, data []byte, offset int64) error
+	Ended  func(session string, code int, reason string)
+}
+
+// Manager is the agent's side: it starts keepers and connects to them.
+type Manager struct {
+	dir       string
+	callbacks Callbacks
+	findLogin func() (string, error)
+
+	mu       sync.Mutex
+	attached map[string]*attachment
+}
+
+type attachment struct {
+	conn   net.Conn
+	sendMu sync.Mutex
+}
+
+// NewManager returns a manager for the terminals in the machine's run directory, which is
+// emptied when the machine starts, as their keepers are.
+func NewManager(enabled bool, callbacks Callbacks) *Manager {
+	dir := "/run/compute-agent/terminals"
+	if runtime.GOOS == "darwin" {
+		dir = "/var/run/compute-agent/terminals"
+	}
+	return newManager(dir, callbacks, func() (string, error) {
+		if !enabled {
+			return "", errors.New("login terminals disabled by config")
+		}
+		return FindLogin(runtime.GOOS, os.Geteuid(), exec.LookPath)
+	})
+}
+
+func newManager(dir string, callbacks Callbacks, findLogin func() (string, error)) *Manager {
+	return &Manager{dir: dir, callbacks: callbacks, findLogin: findLogin, attached: map[string]*attachment{}}
+}
+
+// Available returns nil when this agent can open login terminals, or why it can't.
+func (m *Manager) Available() error {
+	_, err := m.findLogin()
+	return err
+}
+
+// Open starts a terminal on the system's login program and attaches to it. login asks for
+// the password and opens the account's session: the agent vouches for nobody.
+func (m *Manager) Open(info Info) error {
+	login, err := m.findLogin()
+	if err != nil {
+		return err
+	}
+	info.Started = time.Now().UTC()
+	if err := info.check(); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(m.dir, 0o700); err != nil {
+		return err
+	}
+	// The directory is what keeps other users away from the sockets.
+	if err := os.Chmod(m.dir, 0o700); err != nil {
+		return err
+	}
+	if err := launch(spec{
+		Info:    info,
+		Socket:  socketPath(m.dir, info.Session),
+		Program: []string{login, "--", info.Account},
+	}); err != nil {
+		return err
+	}
+	return m.Attach(info.Session, info.Owner, 0)
+}
+
+// Attach connects to a terminal that is already there, and has its output sent from an
+// offset on. It takes the place of an earlier attachment.
+func (m *Manager) Attach(session, owner string, offset int64) error {
+	conn, requests, info, err := m.connect(session)
+	if err != nil {
+		return err
+	}
+	if owner == "" || info.Owner != owner {
+		conn.Close()
+		return ErrGone // not a word about other people's terminals
+	}
+	a := &attachment{conn: conn}
+	if err := a.send(agentMessage{Attach: &offset}); err != nil {
+		conn.Close()
+		return err
+	}
+	m.mu.Lock()
+	if old := m.attached[session]; old != nil {
+		old.conn.Close()
+	}
+	m.attached[session] = a
+	m.mu.Unlock()
+	go m.follow(info, a, requests)
+	return nil
+}
+
+// connect dials a keeper and hears which terminal it holds.
+func (m *Manager) connect(session string) (net.Conn, *json.Decoder, Info, error) {
+	if !sessionRe.MatchString(session) {
+		return nil, nil, Info{}, fmt.Errorf("invalid session %q", session)
+	}
+	path := socketPath(m.dir, session)
+	conn, err := net.DialTimeout("unix", path, dialTimeout)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil, Info{}, ErrGone
+		}
+		if isRefused(err) {
+			_ = os.Remove(path) // its keeper was killed
+			return nil, nil, Info{}, ErrGone
+		}
+		return nil, nil, Info{}, err
+	}
+	var first keeperMessage
+	messages := json.NewDecoder(conn)
+	_ = conn.SetReadDeadline(time.Now().Add(dialTimeout))
+	if err := messages.Decode(&first); err != nil {
+		conn.Close()
+		if errors.Is(err, io.EOF) || isReset(err) {
+			return nil, nil, Info{}, ErrGone // it was just ending
+		}
+		return nil, nil, Info{}, fmt.Errorf("the terminal does not answer: %w", err)
+	}
+	if first.Info == nil {
+		conn.Close()
+		return nil, nil, Info{}, errors.New("the terminal does not say which it is")
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+	return conn, messages, *first.Info, nil
+}
+
+func (m *Manager) follow(info Info, a *attachment, messages *json.Decoder) {
+	defer m.drop(info.Session, a)
+	for {
+		var msg keeperMessage
+		if messages.Decode(&msg) != nil {
+			if m.current(info.Session, a) {
+				m.callbacks.Ended(info.Session, -1, "the terminal was killed")
+			}
+			return
+		}
+		var err error
+		switch {
+		case msg.Attached:
+			err = m.callbacks.Attached(info, msg.Offset)
+		case len(msg.Output) > 0:
+			err = m.callbacks.Output(info.Session, msg.Output, msg.Offset)
+		case msg.Ended != nil:
+			m.callbacks.Ended(info.Session, msg.Ended.Code, msg.Ended.Reason)
+			return
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// current tells whether a is still wanted: not detached, and not replaced.
+func (m *Manager) current(session string, a *attachment) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.attached[session] == a
+}
+
+func (m *Manager) drop(session string, a *attachment) {
+	m.mu.Lock()
+	if m.attached[session] == a {
+		delete(m.attached, session)
+	}
+	m.mu.Unlock()
+	a.conn.Close()
+}
+
+func (a *attachment) send(msg agentMessage) error {
+	a.sendMu.Lock()
+	defer a.sendMu.Unlock()
+	_ = a.conn.SetWriteDeadline(time.Now().Add(dialTimeout))
+	return json.NewEncoder(a.conn).Encode(msg)
+}
+
+func (m *Manager) send(session string, msg agentMessage) error {
+	m.mu.Lock()
+	a := m.attached[session]
+	m.mu.Unlock()
+	if a == nil {
+		return errors.New("the terminal is not attached")
+	}
+	return a.send(msg)
+}
+
+// Attached tells whether a session is one of the attached terminals.
+func (m *Manager) Attached(session string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.attached[session] != nil
+}
+
+func (m *Manager) Input(session, data string) error {
+	if data == "" {
+		return nil
+	}
+	return m.send(session, agentMessage{Input: []byte(data)})
+}
+
+func (m *Manager) Resize(session string, cols, rows int) error {
+	if cols <= 0 || rows <= 0 || cols > 0xffff || rows > 0xffff {
+		return fmt.Errorf("invalid size %d×%d", cols, rows)
+	}
+	return m.send(session, agentMessage{Cols: cols, Rows: rows})
+}
+
+// Close ends a terminal and what runs in it.
+func (m *Manager) Close(session string) error { return m.send(session, agentMessage{Close: true}) }
+
+// Detach lets go of a terminal, which goes on.
+func (m *Manager) Detach(session string) {
+	m.mu.Lock()
+	a := m.attached[session]
+	m.mu.Unlock()
+	if a != nil {
+		m.drop(session, a)
+	}
+}
+
+// DetachAll lets go of every terminal, for when there is nobody to pass output on to.
+func (m *Manager) DetachAll() {
+	m.mu.Lock()
+	sessions := make([]string, 0, len(m.attached))
+	for session := range m.attached {
+		sessions = append(sessions, session)
+	}
+	m.mu.Unlock()
+	for _, session := range sessions {
+		m.Detach(session)
+	}
+}
+
+// List returns one person's terminals, oldest first.
+func (m *Manager) List(owner string) ([]Info, error) {
+	entries, err := os.ReadDir(m.dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var list []Info
+	for _, entry := range entries {
+		session, ok := strings.CutSuffix(filepath.Base(entry.Name()), ".sock")
+		if !ok {
+			continue
+		}
+		conn, _, info, err := m.connect(session)
+		if errors.Is(err, ErrGone) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		conn.Close()
+		if owner != "" && info.Owner == owner {
+			list = append(list, info)
+		}
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Started.Before(list[j].Started) })
+	return list, nil
+}
