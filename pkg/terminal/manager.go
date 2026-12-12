@@ -193,6 +193,10 @@ func (m *Manager) follow(info Info, a *attachment, messages *json.Decoder) {
 		case len(msg.Output) > 0:
 			err = m.callbacks.Output(info.Session, msg.Output, msg.Offset)
 		case msg.Ended != nil:
+			// The keeper hangs up once nobody can attach any more. Until then the news would
+			// be early: whoever acts on it could still find the terminal there.
+			_ = a.conn.SetReadDeadline(time.Now().Add(dialTimeout))
+			_, _ = io.Copy(io.Discard, a.conn)
 			m.callbacks.Ended(info.Session, msg.Ended.Code, msg.Ended.Reason)
 			return
 		}
