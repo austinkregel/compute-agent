@@ -399,6 +399,9 @@ func TestDeepMerge_NewFieldsGetDefaults(t *testing.T) {
 	if cfg.Shell.IdleTimeoutSec != 60 {
 		t.Errorf("expected Shell.IdleTimeoutSec to default to 60, got %d", cfg.Shell.IdleTimeoutSec)
 	}
+	if !cfg.Shell.Login {
+		t.Error("expected Shell.Login to default to true")
+	}
 	if cfg.Variant.Desired != VariantHeadless {
 		t.Errorf("expected Variant.Desired to default to headless, got %q", cfg.Variant.Desired)
 	}

@@ -8,6 +8,7 @@ This directory contains the Go server monitoring agent and produces a single sel
 - Periodic telemetry (`cpu`, `mem`, `load`, `uptime`) via gopsutil.
 - OS update availability telemetry (best-effort) with periodic 12h refresh + manual refresh trigger from dashboard.
 - Remote shell with PTY (`creack/pty` on Unix, pipe fallback on Windows).
+- Login terminals on Linux and macOS that keep running when the agent, its supervisor, Docker or the control plane restarts (see [Login terminals](#login-terminals)).
 - `admin_run` command executor with allow-list and per-command timeouts.
 - GitHub authorized_keys sync (`sync_keys`) with atomic append semantics.
 
@@ -137,7 +138,8 @@ The agent reads JSON configuration (default `agent-config.json`, override with `
   "shell": {
     "command": "/bin/bash",
     "args": ["-l"],
-    "idleTimeoutSec": 60
+    "idleTimeoutSec": 60,
+    "login": true
   },
   "dirBrowse": {
     "allowedRoots": [],
@@ -162,6 +164,7 @@ Environment overrides:
 | `UPDATE_CHECK_ENABLED`, `UPDATE_CHECK_INTERVAL_HOURS` | OS update check tuning |
 | `ADMIN_ALLOWED_COMMANDS` | comma-separated allow list |
 | `AGENT_SKIP_TLS_VERIFY` | `true/false` to bypass TLS verification (dev only) |
+| `AGENT_LOGIN_ENABLED` | `true/false`, whether login terminals are offered (the container image sets `false`) |
 | `OHM_PORT` | override OpenHardwareMonitor HTTP port (Windows thermal) |
 | `CLIENT_CONFIG_PATH` | alternate config path (also `--config`) |
 
@@ -191,6 +194,38 @@ Notes:
 ```
 
 The binary logs to stdout and to the file configured via `logging.file`. Service managers (systemd, supervisord, etc.) can run the binary directly with the desired config file.
+
+## Login terminals
+
+A `shell_start` command that names a `user` opens a terminal on the system's own `login`
+program for that account, as a text console does. `login` asks for the password and opens
+the account's session. The agent never falls back to its own shell: where it can't do this
+it says so, in the `login` capability and in the `shell_closed` it answers with. It needs
+`admin.enableShell`, `shell.login` (on by default) and an agent running as root.
+
+Each one is held by a process of its own, started as `compute-agent keep-terminal`, which
+systemd sees as `compute-agent-terminal-<session>.scope`. So what runs in it, an OS update
+for example, goes on through:
+
+- a restart or update of the agent, and a restart of supervisord or Docker;
+- a restart of the control plane, and a lost network on either side.
+
+Nothing waits for someone to look: the last megabyte or more of output is remembered, and
+the person who opened the terminal can come back to it and get what they missed. It ends
+when they close it, when its shell ends, or when the machine shuts down.
+
+| Command | Answer |
+| --- | --- |
+| `shell_start` `{session, user}` | `shell_attached`, then `shell_output`; or `shell_closed` |
+| `shell_attach` `{session, offset}` | the same, from that offset on |
+| `shell_detach` `{session}` | none; the terminal goes on |
+| `shell_list` `{requestId}` | `shell_list_result` `{requestId, terminals: [{session, user, started}]}` |
+
+`shell_input`, `shell_resize` and `shell_close` are those of other shells. `offset` counts
+the bytes printed since the start: each `shell_output` carries the offset after it, and
+`shell_attached` the one output follows from. When that is later than the one asked for,
+the part between is no longer remembered. Only the person who opened a terminal, as named
+in the signed command, can list or attach to it.
 
 ## Running in Docker
 

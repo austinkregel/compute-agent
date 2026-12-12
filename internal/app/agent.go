@@ -27,6 +27,7 @@ import (
 	"github.com/austinkregel/compute-agent/pkg/logging"
 	"github.com/austinkregel/compute-agent/pkg/telemetry"
 	"github.com/austinkregel/compute-agent/pkg/telephony"
+	"github.com/austinkregel/compute-agent/pkg/terminal"
 	"github.com/austinkregel/compute-agent/pkg/transport"
 	"github.com/austinkregel/compute-agent/pkg/version"
 )
@@ -78,6 +79,7 @@ type Agent struct {
 	transport *transport.Client
 	telemetry *telemetry.Publisher
 	admin     *admin.Runner
+	terminals *terminal.Manager
 	uploads   *fileops.UploadManager
 	kiosk     kiosk.Manager
 	direct    *directserver.Server
@@ -122,10 +124,20 @@ func New(cfg *config.Config, log *logging.Logger) (*Agent, error) {
 		OnClosed: agent.emitShellClosed,
 	})
 
+	agent.terminals = terminal.NewManager(cfg.Admin.EnableShell && cfg.Shell.Login, terminal.Callbacks{
+		Attached: agent.emitTerminalAttached,
+		Output:   agent.emitTerminalOutput,
+		Ended:    agent.emitShellClosed,
+	})
+
 	handlers := transport.Handlers{
 		Hello:           agent.handleHello,
+		Disconnected:    agent.terminals.DetachAll,
 		AdminRun:        agent.handleAdminRun,
 		ShellStart:      agent.handleShellStart,
+		ShellAttach:     agent.handleShellAttach,
+		ShellDetach:     agent.handleShellDetach,
+		ShellList:       agent.handleShellList,
 		ShellInput:      agent.handleShellInput,
 		ShellResize:     agent.handleShellResize,
 		ShellClose:      agent.handleShellClose,
@@ -207,6 +219,7 @@ func New(cfg *config.Config, log *logging.Logger) (*Agent, error) {
 	agent.caps.Register(batteryCap{})
 	agent.caps.Register(thermalCap{})
 	agent.caps.Register(fileCap{})
+	agent.caps.Register(loginCap{available: agent.terminals.Available})
 
 	// Wire the Android companion app bridge if enabled (phone-class agents only).
 	if cfg.Telephony.Enabled {
@@ -501,24 +514,78 @@ func (a *Agent) handleAdminRun(msg transport.AdminCommand) {
 }
 
 func (a *Agent) handleShellStart(msg transport.ShellStart) {
+	if msg.User != "" {
+		// Never the agent's own shell instead: that one may be root's.
+		info := terminal.Info{Session: msg.Session, Owner: msg.Actor, Account: msg.User}
+		if err := a.terminals.Open(info); err != nil {
+			a.emitShellClosed(msg.Session, 1, err.Error())
+		}
+		return
+	}
 	if err := a.admin.StartShell(a.ctxOrBackground(), msg.Session); err != nil {
 		a.emitShellClosed(msg.Session, 1, err.Error())
 	}
 }
 
+func (a *Agent) handleShellAttach(msg transport.ShellAttach) {
+	if err := a.terminals.Attach(msg.Session, msg.Actor, msg.Offset); err != nil {
+		a.emitShellClosed(msg.Session, 1, err.Error())
+	}
+}
+
+func (a *Agent) handleShellDetach(msg transport.ShellDetach) {
+	a.terminals.Detach(msg.Session)
+}
+
+func (a *Agent) handleShellList(msg transport.ShellList) {
+	result := map[string]any{"requestId": msg.RequestID}
+	if list, err := a.terminals.List(msg.Actor); err != nil {
+		result["error"] = err.Error()
+	} else {
+		terminals := make([]map[string]any, 0, len(list))
+		for _, info := range list {
+			terminals = append(terminals, map[string]any{
+				"session": info.Session, "user": info.Account, "started": info.Started.UnixMilli(),
+			})
+		}
+		result["terminals"] = terminals
+	}
+	if err := a.transport.Emit("shell_list_result", result); err != nil {
+		a.log.Error("failed to emit shell_list_result", "error", err)
+	}
+}
+
 func (a *Agent) handleShellInput(msg transport.ShellInput) {
+	if a.terminals.Attached(msg.Session) {
+		if err := a.terminals.Input(msg.Session, msg.Data); err != nil {
+			a.log.Error("terminal input failed", "session", msg.Session, "error", err)
+		}
+		return
+	}
 	if err := a.admin.SendInput(msg.Session, msg.Data); err != nil {
 		a.log.Error("shell input failed", "session", msg.Session, "error", err)
 	}
 }
 
 func (a *Agent) handleShellResize(msg transport.ShellResize) {
+	if a.terminals.Attached(msg.Session) {
+		if err := a.terminals.Resize(msg.Session, msg.Cols, msg.Rows); err != nil {
+			a.log.Debug("terminal resize failed", "session", msg.Session, "error", err)
+		}
+		return
+	}
 	if err := a.admin.Resize(msg.Session, msg.Cols, msg.Rows); err != nil {
 		a.log.Debug("shell resize failed", "session", msg.Session, "error", err)
 	}
 }
 
 func (a *Agent) handleShellClose(msg transport.ShellClose) {
+	if a.terminals.Attached(msg.Session) {
+		if err := a.terminals.Close(msg.Session); err != nil {
+			a.log.Error("terminal close failed", "session", msg.Session, "error", err)
+		}
+		return
+	}
 	if err := a.admin.CloseShell(msg.Session); err != nil {
 		a.log.Debug("shell close failed", "session", msg.Session, "error", err)
 	}
@@ -1166,6 +1233,22 @@ func (a *Agent) emitShellOutput(session string, data []byte) {
 	_ = a.transport.Emit("shell_output", map[string]any{
 		"session": session,
 		"data":    string(data),
+	})
+}
+
+func (a *Agent) emitTerminalAttached(info terminal.Info, offset int64) error {
+	return a.transport.Emit("shell_attached", map[string]any{
+		"session": info.Session,
+		"user":    info.Account,
+		"offset":  offset,
+	})
+}
+
+func (a *Agent) emitTerminalOutput(session string, data []byte, offset int64) error {
+	return a.transport.Emit("shell_output", map[string]any{
+		"session": session,
+		"data":    string(data),
+		"offset":  offset,
 	})
 }
 

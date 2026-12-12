@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -918,6 +919,57 @@ func TestConnectOnce_SignedCommand(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("timeout waiting for shell_start handler")
+	}
+}
+
+func TestConnectOnce_TerminalCommands(t *testing.T) {
+	srv := mockWSServer(t, func(conn *websocket.Conn) {
+		nonce, _ := cmdsig.GenerateSessionNonce()
+		signer := cmdsig.NewSigner(cmdsig.DeriveSessionKey("secret", nonce))
+		ackData, _ := json.Marshal(HelloAckPayload{SessionNonce: nonce})
+		sendJSON(conn, Message{Event: "hello_ack", Data: ackData})
+		for _, command := range []struct {
+			event   string
+			payload map[string]any
+		}{
+			{"shell_start", map[string]any{"session": "s", "user": "ada", "_actor": "sub"}},
+			{"shell_attach", map[string]any{"session": "s", "offset": int64(7e10), "_actor": "sub"}},
+			{"shell_detach", map[string]any{"session": "s", "_actor": "sub"}},
+			{"shell_list", map[string]any{"requestId": "r", "_actor": "sub"}},
+		} {
+			envelope, _ := signer.Sign(command.event, command.payload)
+			data, _ := json.Marshal(envelope)
+			sendJSON(conn, Message{Event: "signed_command", Data: data})
+		}
+		time.Sleep(100 * time.Millisecond)
+	})
+	defer srv.Close()
+
+	var got []any
+	client := &Client{
+		cfg: Config{ServerURL: srv.URL, ClientID: "test", AuthToken: "secret", SocketPath: "/ws/agent"},
+		log: testLog(t),
+		handlers: Handlers{
+			ShellStart:   func(m ShellStart) { got = append(got, m) },
+			ShellAttach:  func(m ShellAttach) { got = append(got, m) },
+			ShellDetach:  func(m ShellDetach) { got = append(got, m) },
+			ShellList:    func(m ShellList) { got = append(got, m) },
+			Disconnected: func() { got = append(got, "disconnected") },
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = client.connectOnce(ctx)
+
+	want := []any{
+		ShellStart{Session: "s", User: "ada", Actor: "sub"},
+		ShellAttach{Session: "s", Offset: 7e10, Actor: "sub"},
+		ShellDetach{Session: "s"},
+		ShellList{RequestID: "r", Actor: "sub"},
+		"disconnected",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %+v\nwant %+v", got, want)
 	}
 }
 

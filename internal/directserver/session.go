@@ -442,6 +442,11 @@ func (s *Session) handleShellStart(data json.RawMessage) {
 	if err := json.Unmarshal(data, &msg); err != nil {
 		return
 	}
+	if msg.User != "" {
+		// Not the agent's own shell instead: that one may be root's.
+		s.emitShellClosed(msg.Session, 1, "direct mode has no login terminals")
+		return
+	}
 	s.shellMu.Lock()
 	s.shells[msg.Session] = true
 	s.shellMu.Unlock()

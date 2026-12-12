@@ -42,6 +42,7 @@ service. Prefer a dedicated account and grant only what a specific feature needs
 | Kiosk as a system service | root, or run as the desktop user | Display autodetection reads another user's `.Xauthority` and scans `/proc/<pid>/environ` for the D-Bus address |
 | Self-update, variant switch | Write access to the install directory and the binary | Writes `<exe>.new` and renames over the running binary |
 | Direct mode on a port below 1024 | root or `CAP_NET_BIND_SERVICE` | Ordinary bind restriction; there is no default listen address |
+| Login terminals | root | The system's `login` only works as root. It checks the account's password itself |
 | Windows service install | Administrator | `CreateService` and recovery configuration. See [docs/WINDOWS_SERVICE.md](docs/WINDOWS_SERVICE.md) |
 
 Kernel alerts degrade rather than fail: unprivileged, the monitor runs but sees
@@ -88,6 +89,12 @@ key sync, and file operations rely entirely on command-signature verification.
 **Interactive shells are not allowlisted.** `admin.enableShell` is the whole gate;
 the command comes from `shell.command`/`shell.args`. Shell access is an
 authorization decision made at the control plane, not a command-filtering one.
+
+**Login terminals ask for a password.** A `shell_start` that names a `user` runs the
+system's `login` for that account and nothing else. The control plane decides who may ask,
+and the machine decides who may log in. Such a terminal outlives the agent (see the
+README), in a process whose socket, under `/run/compute-agent/terminals`, only root can
+reach. The control plane can return to one only on behalf of the person who opened it.
 
 ## File operations
 
@@ -162,6 +169,7 @@ Privilege- and safety-relevant settings, with defaults:
 | Key | Default | Effect |
 |---|---|---|
 | `admin.enableShell` | `false` | Interactive PTY sessions |
+| `shell.login` | `true` | Login terminals, where `admin.enableShell` is on and the agent runs as root |
 | `admin.allowedCommands` | none | **Empty denies everything** |
 | `admin.allowlistMode` | `merge` | `merge` unions local and control-plane lists; `cp-authoritative` takes the pushed list verbatim |
 | `admin.allowedCwds` | none | **Empty rejects any request naming a cwd** |

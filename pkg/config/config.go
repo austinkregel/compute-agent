@@ -273,6 +273,11 @@ type ShellConfig struct {
 	// IdleTimeoutSec closes interactive shell sessions after this many seconds without
 	// any activity (input/output/resize). Defaults to 60.
 	IdleTimeoutSec int `json:"idleTimeoutSec"`
+
+	// Login lets terminals be opened on the system's login program, for an account the
+	// request names. It also needs admin.enableShell and an agent running as root. They
+	// have no idle timeout, and outlive the agent. Defaults to true.
+	Login bool `json:"login"`
 }
 
 // DefaultPath returns the config path honoring CLIENT_CONFIG_PATH.
@@ -358,6 +363,7 @@ func defaultConfig() Config {
 			Command:        shellCmd,
 			Args:           shellArgs,
 			IdleTimeoutSec: 60,
+			Login:          true,
 		},
 		Logging: LoggingConfig{
 			FilePath: filepath.Join(".", "agent.log"),
@@ -469,6 +475,11 @@ func (c *Config) applyEnvOverrides() {
 	if v := os.Getenv("AGENT_DOCKER_ENABLED"); v != "" {
 		if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
 			c.Docker.Enabled = b
+		}
+	}
+	if v := os.Getenv("AGENT_LOGIN_ENABLED"); v != "" {
+		if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
+			c.Shell.Login = b
 		}
 	}
 	if v := os.Getenv("AGENT_DOCKER_SOCKET"); v != "" {
