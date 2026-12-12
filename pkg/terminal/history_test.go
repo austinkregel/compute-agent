@@ -66,18 +66,18 @@ func TestHistory_ForgetsTheOldest(t *testing.T) {
 	if _, _, _, ok := h.read(0, 10); ok {
 		t.Error("read what was forgotten")
 	}
-	at := h.from(0)
-	if at == 0 || at%4 != 0 {
-		t.Errorf("goes on at %d, inside a character", at)
+	at, end := h.from(0)
+	if at == 0 || at%4 != 0 || end != 1200 {
+		t.Errorf("goes on at %d to %d, or inside a character", at, end)
 	}
 	if got := readAll(t, h, at, 50); got != strings.Repeat("🌞", int(1200-at)/4) {
 		t.Errorf("got %q", got)
 	}
 	// Someone up to date goes on where they were; an impossible offset starts over.
-	if got := h.from(1196); got != 1196 {
-		t.Errorf("from(1196) = %d", got)
+	if got, end := h.from(1196); got != 1196 || end != 1200 {
+		t.Errorf("from(1196) = %d, %d", got, end)
 	}
-	if got := h.from(5000); got != at {
+	if got, _ := h.from(5000); got != at {
 		t.Errorf("from(5000) = %d, want %d", got, at)
 	}
 }

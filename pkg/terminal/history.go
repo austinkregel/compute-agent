@@ -43,9 +43,10 @@ func (h *history) finish(e ended) {
 	h.notify()
 }
 
-// from returns where output can be had from, for someone who has it up to offset. It is
-// later than offset when that part is forgotten, and 0 when offset was never reached.
-func (h *history) from(offset int64) int64 {
+// from returns where output can be had from, for someone who has it up to offset, and how
+// far it goes by now. The start is later than offset when that part is forgotten, and 0
+// when offset was never reached.
+func (h *history) from(offset int64) (at, end int64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	start := h.end - int64(len(h.data))
@@ -55,17 +56,17 @@ func (h *history) from(offset int64) int64 {
 		fallthrough
 	case offset < start:
 		if start == 0 {
-			return 0
+			return 0, h.end
 		}
 		// The oldest byte kept can be inside a character.
 		for i := 0; i < utf8.UTFMax && i < len(h.data); i++ {
 			if utf8.RuneStart(h.data[i]) {
-				return start + int64(i)
+				return start + int64(i), h.end
 			}
 		}
-		return start
+		return start, h.end
 	}
-	return offset
+	return offset, h.end
 }
 
 // read returns up to limit bytes after offset. With nothing to return it gives the channel

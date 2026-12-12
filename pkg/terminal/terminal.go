@@ -40,6 +40,7 @@ type Info struct {
 type keeperMessage struct {
 	Info     *Info  `json:"info,omitempty"`
 	Attached bool   `json:"attached,omitempty"` // output follows from Offset
+	End      int64  `json:"end,omitempty"`      // with Attached: up to here it was printed before
 	Output   []byte `json:"output,omitempty"`   // whole characters, up to Offset
 	Offset   int64  `json:"offset,omitempty"`
 	Ended    *ended `json:"ended,omitempty"`
