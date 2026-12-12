@@ -45,7 +45,7 @@ func TestMain(m *testing.M) {
 	}
 	if dir := os.Getenv("TEST_AGENT_DIR"); dir != "" {
 		agent := newManager(dir, Callbacks{
-			Attached: func(Info, int64) error { return nil },
+			Attached: func(Info, int64, int64) error { return nil },
 			Output:   func(string, []byte, int64) error { return nil },
 			Ended:    func(string, int, string) {},
 		}, func() (string, error) { return filepath.Join(dir, "login"), nil })
@@ -64,16 +64,17 @@ type screen struct {
 	text   string
 	offset int64
 	resets []int64 // the offsets it was told output goes on from
+	end    int64   // how far that was printed before
 	ended  chan string
 }
 
 func (s *screen) callbacks() Callbacks {
 	return Callbacks{
-		Attached: func(_ Info, offset int64) error {
+		Attached: func(_ Info, offset, end int64) error {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			s.resets = append(s.resets, offset)
-			s.offset = offset
+			s.offset, s.end = offset, end
 			return nil
 		},
 		Output: func(_ string, data []byte, offset int64) error {
@@ -249,6 +250,10 @@ func TestTerminal_GoesOnWithoutAnyone(t *testing.T) {
 	text, _ := s.at()
 	if len(s.resets) != 2 || s.resets[1] != at {
 		t.Errorf("went on from %v, want %d", s.resets, at)
+	}
+	// All that was printed before attaching counts as old, and the answer after it doesn't.
+	if old := text[:s.end]; !strings.Contains(old, "done") || strings.Contains(old, "bye") {
+		t.Errorf("old up to %d, of %d", s.end, len(text))
 	}
 	last := -1
 	for i := range 20000 {

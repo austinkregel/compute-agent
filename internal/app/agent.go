@@ -1236,11 +1236,12 @@ func (a *Agent) emitShellOutput(session string, data []byte) {
 	})
 }
 
-func (a *Agent) emitTerminalAttached(info terminal.Info, offset int64) error {
+func (a *Agent) emitTerminalAttached(info terminal.Info, offset, end int64) error {
 	return a.transport.Emit("shell_attached", map[string]any{
 		"session": info.Session,
 		"user":    info.Account,
 		"offset":  offset,
+		"end":     end,
 	})
 }
 

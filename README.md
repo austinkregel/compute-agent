@@ -224,7 +224,9 @@ when they close it, when its shell ends, or when the machine shuts down.
 `shell_input`, `shell_resize` and `shell_close` are those of other shells. `offset` counts
 the bytes printed since the start: each `shell_output` carries the offset after it, and
 `shell_attached` the one output follows from. When that is later than the one asked for,
-the part between is no longer remembered. Only the person who opened a terminal, as named
+the part between is no longer remembered. Its `end` is how far the terminal had got by then:
+a client shows output up to there without acting on it, or it would answer again what
+programs asked the terminal long ago. Only the person who opened a terminal, as named
 in the signed command, can list or attach to it.
 
 ## Running in Docker

@@ -318,8 +318,8 @@ func (k *keeper) serve(conn net.Conn) {
 			}
 			k.conn = conn
 			k.mu.Unlock()
-			at := k.history.from(*m.Attach)
-			if send(keeperMessage{Attached: true, Offset: at}) != nil {
+			at, end := k.history.from(*m.Attach)
+			if send(keeperMessage{Attached: true, Offset: at, End: end}) != nil {
 				return
 			}
 			go func() {
@@ -342,8 +342,9 @@ func (k *keeper) follow(at int64, send func(keeperMessage) error, gone <-chan st
 		out, wait, e, ok := k.history.read(at, chunkSize)
 		switch {
 		case !ok: // too slow: say where it goes on, as after attaching
-			at = k.history.from(at)
-			if send(keeperMessage{Attached: true, Offset: at}) != nil {
+			var end int64
+			at, end = k.history.from(at)
+			if send(keeperMessage{Attached: true, Offset: at, End: end}) != nil {
 				return
 			}
 		case len(out) > 0:

@@ -23,8 +23,9 @@ const dialTimeout = 5 * time.Second
 // Callbacks tell what happens in the terminals that are attached.
 type Callbacks struct {
 	// Attached says from which offset on output follows. When that isn't the offset asked
-	// for, what lies between is forgotten.
-	Attached func(info Info, offset int64) error
+	// for, what lies between is forgotten. Output up to end was printed before: a client
+	// must not act on it again, such as by answering what a program asked the terminal.
+	Attached func(info Info, offset, end int64) error
 	// Output passes on whole characters, and the offset after them. After an error nothing
 	// more is sent: the terminal goes on, to be attached again from the last offset.
 	Output func(session string, data []byte, offset int64) error
@@ -173,7 +174,7 @@ func (m *Manager) follow(info Info, a *attachment, messages *json.Decoder) {
 		var err error
 		switch {
 		case msg.Attached:
-			err = m.callbacks.Attached(info, msg.Offset)
+			err = m.callbacks.Attached(info, msg.Offset, msg.End)
 		case len(msg.Output) > 0:
 			err = m.callbacks.Output(info.Session, msg.Output, msg.Offset)
 		case msg.Ended != nil:
