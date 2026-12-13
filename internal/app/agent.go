@@ -81,6 +81,7 @@ type Agent struct {
 	admin     *admin.Runner
 	terminals *terminal.Manager
 	uploads   *fileops.UploadManager
+	patches   *fileops.PatchManager
 	kiosk     kiosk.Manager
 	direct    *directserver.Server
 	caps      *capability.Registry
@@ -104,6 +105,7 @@ func New(cfg *config.Config, log *logging.Logger) (*Agent, error) {
 		log:         log,
 		logTail:     map[string]*tailHandle{},
 		uploads:     fileops.NewUploadManager(),
+		patches:     fileops.NewPatchManager(),
 		execCancels: map[string]context.CancelFunc{},
 		caps:        capability.New(),
 	}
@@ -155,6 +157,9 @@ func New(cfg *config.Config, log *logging.Logger) (*Agent, error) {
 		FilePutStart:    agent.handleFilePutStart,
 		FilePutChunk:    agent.handleFilePutChunk,
 		FilePutFinish:   agent.handleFilePutFinish,
+		FilePatchStart:  agent.handleFilePatchStart,
+		FilePatchChunk:  agent.handleFilePatchChunk,
+		FilePatchFinish: agent.handleFilePatchFinish,
 		FileDelete:      agent.handleFileDelete,
 		FileChmod:       agent.handleFileChmod,
 		FileMkdir:       agent.handleFileMkdir,
@@ -961,7 +966,7 @@ func (a *Agent) handleFileGetRequest(msg transport.FileGetRequest) {
 	fail := func(err error) {
 		result.OK = false
 		result.Error = err.Error()
-		result.ErrorCode = fileGetErrorCode(err)
+		result.ErrorCode = fileops.ErrorCode(err)
 		a.log.Warn("file_get_request failed", "requestId", msg.RequestID, "path", msg.Path, "error", result.Error)
 		if emitErr := a.transport.Emit("file_get_result", result); emitErr != nil {
 			a.log.Error("failed to emit file_get_result", "requestId", msg.RequestID, "error", emitErr)
@@ -989,6 +994,12 @@ func (a *Agent) handleFileGetRequest(msg transport.FileGetRequest) {
 			return
 		}
 		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			fail(err)
+			return
+		}
+		result.Version = fileops.Version(info)
 		result.Size = size
 		result.Offset = msg.Offset
 		serve, eof, truncated := fileops.RangeWindow(size, msg.Offset, msg.Length, msg.MaxSize, fileGetMaxBytes)
@@ -1036,6 +1047,12 @@ func (a *Agent) handleFileGetRequest(msg transport.FileGetRequest) {
 		return
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		fail(err)
+		return
+	}
+	result.Version = fileops.Version(info)
 
 	buf := make([]byte, fileGetChunkBytes)
 	var offset int64
@@ -1063,22 +1080,6 @@ func (a *Agent) handleFileGetRequest(msg transport.FileGetRequest) {
 	result.EOF = true
 	a.log.Info("file_get_request completed", "requestId", msg.RequestID, "path", msg.Path, "size", offset)
 	emitResult()
-}
-
-// fileGetErrorCode maps a read failure to a machine-readable error code.
-func fileGetErrorCode(err error) string {
-	switch {
-	case errors.Is(err, fileops.ErrIsDirectory):
-		return "is_dir"
-	case errors.Is(err, fileops.ErrFileTooLarge):
-		return "too_large"
-	case errors.Is(err, fileops.ErrHardDeny), os.IsPermission(err):
-		return "permission"
-	case os.IsNotExist(err):
-		return "not_found"
-	default:
-		return "io"
-	}
 }
 
 func (a *Agent) handleFilePutStart(msg transport.FilePutStartRequest) {
@@ -1141,6 +1142,68 @@ func (a *Agent) handleFilePutFinish(msg transport.FilePutFinishRequest) {
 
 	if err := a.transport.Emit("file_put_result", result); err != nil {
 		a.log.Error("failed to emit file_put_result", "requestId", msg.RequestID, "error", err)
+	}
+}
+
+func (a *Agent) handleFilePatchStart(msg transport.FilePatchStartRequest) {
+	allowed := func(path string) error { return fileops.CheckPathPolicy(path, msg.Force) }
+	path, err := a.patches.Start(msg.RequestID, msg.Path, msg.Version, msg.Edits, allowed)
+	if err != nil {
+		a.failPatch(msg.RequestID, msg.Path, err)
+		return
+	}
+	a.log.Info("file_patch_start accepted", "requestId", msg.RequestID, "path", path, "edits", len(msg.Edits))
+	ready := transport.FilePatchReady{ClientID: a.cfg.ClientID, RequestID: msg.RequestID, Path: path}
+	if err := a.transport.Emit("file_patch_ready", ready); err != nil {
+		a.log.Error("failed to emit file_patch_ready", "requestId", msg.RequestID, "error", err)
+	}
+}
+
+func (a *Agent) handleFilePatchChunk(msg transport.FilePatchChunk) {
+	err := a.patches.WriteChunk(msg.RequestID, msg.Offset, msg.Data)
+	if errors.Is(err, fileops.ErrPatchNotFound) {
+		// Chunks still on their way after a failure, which was answered then. Where it
+		// was dropped for another reason, the answer to the finish says so.
+		a.log.Debug("file_patch_chunk for no patch", "requestId", msg.RequestID)
+		return
+	}
+	if err != nil {
+		a.patches.Cancel(msg.RequestID)
+		a.failPatch(msg.RequestID, "", err)
+	}
+}
+
+func (a *Agent) handleFilePatchFinish(msg transport.FilePatchFinishRequest) {
+	after, err := a.patches.Finish(msg.RequestID)
+	if err != nil {
+		a.failPatch(msg.RequestID, "", err)
+		return
+	}
+	a.log.Info("file_patch_finish completed", "requestId", msg.RequestID, "path", after.Path, "size", after.Size)
+	result := transport.FilePatchResult{
+		ClientID:  a.cfg.ClientID,
+		RequestID: msg.RequestID,
+		OK:        true,
+		Path:      after.Path,
+		Size:      after.Size,
+		Version:   after.Version,
+	}
+	if err := a.transport.Emit("file_patch_result", result); err != nil {
+		a.log.Error("failed to emit file_patch_result", "requestId", msg.RequestID, "error", err)
+	}
+}
+
+func (a *Agent) failPatch(requestID, path string, reason error) {
+	a.log.Warn("file_patch failed", "requestId", requestID, "path", path, "error", reason)
+	result := transport.FilePatchResult{
+		ClientID:  a.cfg.ClientID,
+		RequestID: requestID,
+		Path:      path,
+		Error:     reason.Error(),
+		ErrorCode: fileops.ErrorCode(reason),
+	}
+	if err := a.transport.Emit("file_patch_result", result); err != nil {
+		a.log.Error("failed to emit file_patch_result", "requestId", requestID, "error", err)
 	}
 }
 

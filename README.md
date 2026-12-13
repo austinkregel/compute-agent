@@ -241,6 +241,35 @@ a client shows output up to there without acting on it, or it would answer again
 programs asked the terminal long ago. Only the person who opened a terminal, as named
 in the signed command, can list or attach to it.
 
+## Changing parts of files
+
+With `file_patch_*` a client changes a large file by sending only what is new. Agents that can
+do this have `patch` among the features of their `file` capability.
+
+| Command | Answer |
+| --- | --- |
+| `file_patch_start` `{requestId, path, version, edits: [{offset, removeLen, insertLen}], force}` | `file_patch_ready` `{requestId, path}`, or a failed `file_patch_result` |
+| `file_patch_chunk` `{requestId, offset, data}` | none, unless it fails |
+| `file_patch_finish` `{requestId}` | `file_patch_result` `{requestId, ok, path, size, version, error, errorCode}` |
+
+- Each edit removes `removeLen` bytes at `offset` and puts `insertLen` new ones there. Offsets
+  count in the file as it was. The edits are in order and don't overlap. One at the end of the
+  file appends.
+- The chunks carry the new bytes of all edits, one after another and in order, in base64. Their
+  `offset` counts in those bytes. A patch can insert up to 32 MB.
+- `version` is the one that `file_get_result` gave for the file the edits were made for. It is
+  required. When the file was changed or replaced since, the patch fails with `stale`. Clients
+  only compare versions. The answer carries the new one, to go on with.
+
+The agent writes a new file beside the old one and then swaps them, so the file is always the
+old or the new one, also after a crash. That needs as much free space as the file takes. The
+owner, permissions and extended attributes stay, and so do symbolic links. Where one of those
+can't be kept, nothing is changed, and neither is a file with hard links. On Windows the access
+list stays, but the owner becomes the agent's account.
+
+`errorCode` is one of `stale`, `not_found`, `permission`, `force_required`, `is_dir`,
+`unsupported`, `too_large`, `invalid` and `io`.
+
 ## Running in Docker
 
 The release workflow publishes `ghcr.io/austinkregel/compute-agent` for
