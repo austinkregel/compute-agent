@@ -20,6 +20,7 @@ import (
 	"nhooyr.io/websocket"
 
 	"github.com/austinkregel/compute-agent/pkg/cmdsig"
+	"github.com/austinkregel/compute-agent/pkg/fileops"
 	"github.com/austinkregel/compute-agent/pkg/logging"
 )
 
@@ -78,6 +79,9 @@ type Handlers struct {
 	FilePutStart    func(FilePutStartRequest)
 	FilePutChunk    func(FilePutChunk)
 	FilePutFinish   func(FilePutFinishRequest)
+	FilePatchStart  func(FilePatchStartRequest)
+	FilePatchChunk  func(FilePatchChunk)
+	FilePatchFinish func(FilePatchFinishRequest)
 	FileDelete      func(FileDeleteRequest)
 	FileChmod       func(FileChmodRequest)
 	FileMkdir       func(FileMkdirRequest)
@@ -232,6 +236,7 @@ type DirListResponse struct {
 	Mode      string         `json:"mode"`
 	Path      string         `json:"path"`
 	Entries   []DirListEntry `json:"entries"`
+	Truncated bool           `json:"truncated,omitempty"` // There is more in it than was listed
 	Error     string         `json:"error,omitempty"`
 }
 
@@ -288,8 +293,8 @@ type FilePutStartRequest struct {
 	ClientID  string `json:"clientId"`
 	RequestID string `json:"requestId"`
 	Path      string `json:"path"`      // Absolute path where file should be written
-	Size      int64  `json:"size"`      // Expected total file size in bytes
-	Mode      string `json:"mode"`      // Optional permission mode, e.g., "0644"
+	Size      int64  `json:"size"`      // Size in bytes. The upload fails unless exactly as many come
+	Mode      string `json:"mode"`      // Optional permission mode, e.g., "0644". An existing file keeps its own without it
 	Force     bool   `json:"force"`     // If true, allow writing to dangerous paths
 	Overwrite bool   `json:"overwrite"` // If true, overwrite existing files
 }
@@ -297,7 +302,7 @@ type FilePutStartRequest struct {
 // FilePutChunk contains a chunk of file data.
 type FilePutChunk struct {
 	RequestID string `json:"requestId"`
-	Offset    int64  `json:"offset"` // Byte offset within the file
+	Offset    int64  `json:"offset"` // Byte offset within the file. Chunks have to come in order
 	Data      []byte `json:"data"`   // Chunk data (base64 encoded in JSON)
 }
 
@@ -312,9 +317,55 @@ type FilePutResult struct {
 	ClientID  string `json:"clientId"`
 	RequestID string `json:"requestId"`
 	OK        bool   `json:"ok"`
+	Path      string `json:"path,omitempty"` // The file that is written, with links followed
+	Size      int64  `json:"size,omitempty"`
+	Version   string `json:"version,omitempty"` // Of the written file, as in file_get_result
+	Error     string `json:"error,omitempty"`
+	ErrorCode string `json:"errorCode,omitempty"`
+}
+
+// FilePatchStartRequest begins to change parts of a file. The agent answers with
+// file_patch_ready, after which the new text can be sent, or with a failed
+// file_patch_result.
+type FilePatchStartRequest struct {
+	ClientID  string         `json:"clientId"`
+	RequestID string         `json:"requestId"`
+	Path      string         `json:"path"`
+	Version   string         `json:"version"` // Of the file that the edits are for, from file_get_result
+	Edits     []fileops.Edit `json:"edits"`   // In order, not overlapping
+	Force     bool           `json:"force"`   // If true, allow changing files at dangerous paths
+}
+
+// FilePatchReady says that the text of a patch can be sent.
+type FilePatchReady struct {
+	ClientID  string `json:"clientId"`
+	RequestID string `json:"requestId"`
+	Path      string `json:"path"` // The file that will be changed, with links followed
+}
+
+// FilePatchChunk carries some of the text that the edits insert, one after another.
+type FilePatchChunk struct {
+	RequestID string `json:"requestId"`
+	Offset    int64  `json:"offset"` // Byte offset within all of that text
+	Data      []byte `json:"data"`   // Base64 encoded in JSON
+}
+
+// FilePatchFinishRequest says that all of the text was sent.
+type FilePatchFinishRequest struct {
+	RequestID string `json:"requestId"`
+}
+
+// FilePatchResult is the agent's last answer to a patch. Unless OK, the file is
+// as it was.
+type FilePatchResult struct {
+	ClientID  string `json:"clientId"`
+	RequestID string `json:"requestId"`
+	OK        bool   `json:"ok"`
 	Path      string `json:"path,omitempty"`
 	Size      int64  `json:"size,omitempty"`
+	Version   string `json:"version,omitempty"` // Of the changed file
 	Error     string `json:"error,omitempty"`
+	ErrorCode string `json:"errorCode,omitempty"`
 }
 
 // ExecRequest asks the agent to run an allowlisted command and return its
@@ -372,7 +423,8 @@ type FileGetResult struct {
 	RequestID string `json:"requestId"`
 	OK        bool   `json:"ok"`
 	Path      string `json:"path,omitempty"`
-	Size      int64  `json:"size,omitempty"` // Total file size
+	Size      int64  `json:"size,omitempty"`    // Total file size
+	Version   string `json:"version,omitempty"` // Another one as soon as the file changes
 	Error     string `json:"error,omitempty"`
 	// Ranged-read metadata (populated for windowed reads).
 	Offset    int64  `json:"offset,omitempty"`    // Served window start
@@ -952,10 +1004,11 @@ func actorOf(payload json.RawMessage) string {
 // opened the stream is recorded at Info, which is what ties the stream to a
 // person; logging every frame would bury it.
 var highVolumeCommands = map[string]bool{
-	"shell_input":     true,
-	"shell_resize":    true,
-	"file_put_chunk":  true,
-	"log_tail_output": true,
+	"shell_input":      true,
+	"shell_resize":     true,
+	"file_put_chunk":   true,
+	"file_patch_chunk": true,
+	"log_tail_output":  true,
 }
 
 func (c *Client) dispatchSignedCommand(event string, payload json.RawMessage) {
@@ -1219,6 +1272,38 @@ func (c *Client) dispatchSignedCommand(event string, payload json.RawMessage) {
 		}
 		if c.handlers.FilePutFinish != nil {
 			c.handlers.FilePutFinish(msg)
+		}
+
+	case "file_patch_start":
+		var msg FilePatchStartRequest
+		if err := json.Unmarshal(payload, &msg); err != nil {
+			c.log.Error("failed to unmarshal file_patch_start payload", "error", err)
+			return
+		}
+		if c.handlers.FilePatchStart != nil {
+			c.handlers.FilePatchStart(msg)
+		}
+
+	case "file_patch_chunk":
+		var msg FilePatchChunk
+		if err := json.Unmarshal(payload, &msg); err != nil {
+			c.log.Error("failed to unmarshal file_patch_chunk payload", "error", err)
+			return
+		}
+		if c.handlers.FilePatchChunk != nil {
+			c.handlers.FilePatchChunk(msg)
+		}
+
+	case "file_patch_finish":
+		var msg FilePatchFinishRequest
+		if err := json.Unmarshal(payload, &msg); err != nil {
+			c.log.Error("failed to unmarshal file_patch_finish payload", "error", err)
+			return
+		}
+		if c.handlers.FilePatchFinish != nil {
+			// Off the read loop: it copies the whole file. All of its text was
+			// taken before, in order.
+			go c.handlers.FilePatchFinish(msg)
 		}
 
 	case "file_delete_request":

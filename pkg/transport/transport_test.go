@@ -1112,6 +1112,7 @@ func TestDispatchSignedCommand_AllEvents(t *testing.T) {
 		"sync_keys", "agent_update", "switch_variant", "check_updates",
 		"dir_list_request", "exec_request", "exec_allowlist", "file_get_request",
 		"file_put_start", "file_put_chunk", "file_put_finish",
+		"file_patch_start", "file_patch_chunk", "file_patch_finish",
 		"file_delete_request", "file_chmod_request",
 		"file_mkdir_request", "file_rename_request",
 		"kiosk_set", "kiosk_save_layout", "kiosk_get_layouts", "exec_cancel",
@@ -1170,6 +1171,12 @@ func TestDispatchSignedCommand_AllEvents(t *testing.T) {
 				handlers.FilePutChunk = func(FilePutChunk) { mu.Lock(); called = true; mu.Unlock() }
 			case "file_put_finish":
 				handlers.FilePutFinish = func(FilePutFinishRequest) { mu.Lock(); called = true; mu.Unlock() }
+			case "file_patch_start":
+				handlers.FilePatchStart = func(FilePatchStartRequest) { mu.Lock(); called = true; mu.Unlock() }
+			case "file_patch_chunk":
+				handlers.FilePatchChunk = func(FilePatchChunk) { mu.Lock(); called = true; mu.Unlock() }
+			case "file_patch_finish":
+				handlers.FilePatchFinish = func(FilePatchFinishRequest) { mu.Lock(); called = true; mu.Unlock() }
 			case "file_delete_request":
 				handlers.FileDelete = func(FileDeleteRequest) { mu.Lock(); called = true; mu.Unlock() }
 			case "file_chmod_request":

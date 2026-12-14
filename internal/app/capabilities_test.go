@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/austinkregel/compute-agent/internal/kiosk"
@@ -119,14 +120,10 @@ func TestFileCap_Probe(t *testing.T) {
 	if info.State != capability.StateEnabled {
 		t.Errorf("state = %q, want enabled", info.State)
 	}
-	found := false
-	for _, f := range info.Features {
-		if f == "range" {
-			found = true
+	for _, want := range []string{"range", "patch"} {
+		if !slices.Contains(info.Features, want) {
+			t.Errorf("features = %v, want to include %q", info.Features, want)
 		}
-	}
-	if !found {
-		t.Errorf("features = %v, want to include %q", info.Features, "range")
 	}
 }
 

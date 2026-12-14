@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -43,6 +44,7 @@ type Session struct {
 	maxBytes int64
 
 	uploads *fileops.UploadManager
+	patches *fileops.PatchManager
 	shell   *admin.Runner
 
 	writeMu sync.Mutex
@@ -60,6 +62,7 @@ func newSession(ctx context.Context, conn *websocket.Conn, cfg *config.Config, l
 		roots:    roots,
 		maxBytes: maxBytes,
 		uploads:  fileops.NewUploadManager(),
+		patches:  fileops.NewPatchManager(),
 		shells:   map[string]bool{},
 	}
 	// A per-connection shell runner whose output is bound to this session's
@@ -86,6 +89,12 @@ func (s *Session) dispatch(event string, data json.RawMessage) {
 		s.handleFilePutChunk(data)
 	case "file_put_finish":
 		s.handleFilePutFinish(data)
+	case "file_patch_start":
+		s.handleFilePatchStart(data)
+	case "file_patch_chunk":
+		s.handleFilePatchChunk(data)
+	case "file_patch_finish":
+		s.handleFilePatchFinish(data)
 	case "file_delete_request":
 		s.handleFileDelete(data)
 	case "file_chmod_request":
@@ -104,6 +113,7 @@ func (s *Session) dispatch(event string, data json.RawMessage) {
 }
 
 func (s *Session) close() {
+	s.uploads.CancelAll()
 	s.shellMu.Lock()
 	ids := make([]string, 0, len(s.shells))
 	for id := range s.shells {
@@ -159,6 +169,24 @@ func (s *Session) confine(p string) (string, error) {
 	return clean, nil
 }
 
+// mayWrite decides about a file that is to be written. It is asked twice, also with the links of
+// the path followed. A root can be behind a link itself.
+func (s *Session) mayWrite() func(string) error {
+	roots := slices.Clone(s.roots)
+	for _, root := range s.roots {
+		if real, err := filepath.EvalSymlinks(root); err == nil {
+			roots = append(roots, real)
+		}
+	}
+	return func(path string) error {
+		if err := dirbrowse.EnforceAllowedRoots(path, roots); err != nil {
+			return err
+		}
+		// Never with force, whatever the message says.
+		return fileops.CheckPathPolicy(path, false)
+	}
+}
+
 // --- file handlers ---
 
 func (s *Session) handleDirList(data json.RawMessage) {
@@ -200,6 +228,7 @@ func (s *Session) handleDirList(data json.RawMessage) {
 	}
 	resp.Path = clean
 	resp.Entries = toEntries(res.Entries)
+	resp.Truncated = res.Truncated
 	s.emit("dir_list_response", resp)
 }
 
@@ -248,6 +277,7 @@ func (s *Session) handleFileGet(data json.RawMessage) {
 		return
 	}
 	size := info.Size()
+	result["version"] = fileops.Version(info)
 
 	f, err := os.Open(clean)
 	if err != nil {
@@ -334,25 +364,20 @@ func (s *Session) handleFilePutStart(data json.RawMessage) {
 		return
 	}
 	result := transport.FilePutResult{ClientID: s.clientID, RequestID: msg.RequestID}
-	clean, err := s.confine(msg.Path)
-	if err != nil {
-		result.Error = err.Error()
-		s.emit("file_put_result", result)
-		return
-	}
 	if s.maxBytes > 0 && msg.Size > s.maxBytes {
 		result.Error = fmt.Sprintf("upload size %d exceeds limit %d", msg.Size, s.maxBytes)
 		s.emit("file_put_result", result)
 		return
 	}
-	// force is forced off — never escalate past the dangerous-path guards.
-	if err := s.uploads.StartUpload(msg.RequestID, clean, msg.Size, msg.Mode, false, msg.Overwrite); err != nil {
+	path, err := s.uploads.StartUpload(msg.RequestID, msg.Path, msg.Size, msg.Mode, msg.Overwrite, s.mayWrite())
+	if err != nil {
 		result.Error = err.Error()
+		result.ErrorCode = fileops.ErrorCode(err)
 		s.emit("file_put_result", result)
 		return
 	}
 	result.OK = true
-	result.Path = clean
+	result.Path = path
 	s.emit("file_put_result", result)
 }
 
@@ -368,6 +393,7 @@ func (s *Session) handleFilePutChunk(data json.RawMessage) {
 			RequestID: msg.RequestID,
 			OK:        false,
 			Error:     err.Error(),
+			ErrorCode: fileops.ErrorCode(err),
 		})
 	}
 }
@@ -378,16 +404,74 @@ func (s *Session) handleFilePutFinish(data json.RawMessage) {
 		return
 	}
 	result := transport.FilePutResult{ClientID: s.clientID, RequestID: msg.RequestID}
-	path, size, err := s.uploads.FinishUpload(msg.RequestID, msg.Checksum)
+	saved, err := s.uploads.FinishUpload(msg.RequestID, msg.Checksum)
 	if err != nil {
 		result.Error = err.Error()
+		result.ErrorCode = fileops.ErrorCode(err)
 		s.emit("file_put_result", result)
 		return
 	}
 	result.OK = true
-	result.Path = path
-	result.Size = size
+	result.Path = saved.Path
+	result.Size = saved.Size
+	result.Version = saved.Version
 	s.emit("file_put_result", result)
+}
+
+func (s *Session) handleFilePatchStart(data json.RawMessage) {
+	var msg transport.FilePatchStartRequest
+	if err := json.Unmarshal(data, &msg); err != nil {
+		return
+	}
+	path, err := s.patches.Start(msg.RequestID, msg.Path, msg.Version, msg.Edits, s.mayWrite())
+	if err != nil {
+		s.failPatch(msg.RequestID, err)
+		return
+	}
+	s.emit("file_patch_ready", transport.FilePatchReady{ClientID: s.clientID, RequestID: msg.RequestID, Path: path})
+}
+
+func (s *Session) handleFilePatchChunk(data json.RawMessage) {
+	var msg transport.FilePatchChunk
+	if err := json.Unmarshal(data, &msg); err != nil {
+		return
+	}
+	err := s.patches.WriteChunk(msg.RequestID, msg.Offset, msg.Data)
+	if err == nil || errors.Is(err, fileops.ErrPatchNotFound) {
+		// Without a patch it was answered before, or is when it is finished.
+		return
+	}
+	s.patches.Cancel(msg.RequestID)
+	s.failPatch(msg.RequestID, err)
+}
+
+func (s *Session) handleFilePatchFinish(data json.RawMessage) {
+	var msg transport.FilePatchFinishRequest
+	if err := json.Unmarshal(data, &msg); err != nil {
+		return
+	}
+	after, err := s.patches.Finish(msg.RequestID)
+	if err != nil {
+		s.failPatch(msg.RequestID, err)
+		return
+	}
+	s.emit("file_patch_result", transport.FilePatchResult{
+		ClientID:  s.clientID,
+		RequestID: msg.RequestID,
+		OK:        true,
+		Path:      after.Path,
+		Size:      after.Size,
+		Version:   after.Version,
+	})
+}
+
+func (s *Session) failPatch(requestID string, reason error) {
+	s.emit("file_patch_result", transport.FilePatchResult{
+		ClientID:  s.clientID,
+		RequestID: requestID,
+		Error:     reason.Error(),
+		ErrorCode: fileops.ErrorCode(reason),
+	})
 }
 
 func (s *Session) handleFileDelete(data json.RawMessage) {
