@@ -241,6 +241,30 @@ a client shows output up to there without acting on it, or it would answer again
 programs asked the terminal long ago. Only the person who opened a terminal, as named
 in the signed command, can list or attach to it.
 
+## Writing files
+
+With `file_put_*` a client writes a whole file.
+
+| Command | Answer |
+| --- | --- |
+| `file_put_start` `{requestId, path, size, mode, force, overwrite}` | `file_put_result` `{requestId, ok, path, error, errorCode}` |
+| `file_put_chunk` `{requestId, offset, data}` | none, unless it fails |
+| `file_put_finish` `{requestId, checksum}` | `file_put_result` `{requestId, ok, path, size, version, error, errorCode}` |
+
+- The chunks have to come in order and add up to `size` bytes, or the upload fails. Only then is
+  the file put in its place, in one go.
+- A file that was there before keeps its owner, permissions and extended attributes, and a
+  symbolic link still leads to it. `mode`, such as `"0644"`, sets other permissions. As with
+  patches, below, nothing is changed where one of those can't be kept or where the file has hard
+  links.
+- Without `overwrite`, a file that is already there is left alone and the upload fails with
+  `exists`.
+- An upload that nothing more comes for is dropped after five minutes, and what came of it is
+  removed.
+
+A `dir_list_response` has `truncated` set when the directory holds more than was listed. The
+agent lists up to 5,000 names, or fewer when they are very long.
+
 ## Changing parts of files
 
 With `file_patch_*` a client changes a large file by sending only what is new. Agents that can
@@ -268,7 +292,7 @@ can't be kept, nothing is changed, and neither is a file with hard links. On Win
 list stays, but the owner becomes the agent's account.
 
 `errorCode` is one of `stale`, `not_found`, `permission`, `force_required`, `is_dir`,
-`unsupported`, `too_large`, `invalid` and `io`.
+`unsupported`, `too_large`, `invalid`, `exists` and `io`.
 
 ## Running in Docker
 

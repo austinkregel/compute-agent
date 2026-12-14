@@ -236,6 +236,7 @@ type DirListResponse struct {
 	Mode      string         `json:"mode"`
 	Path      string         `json:"path"`
 	Entries   []DirListEntry `json:"entries"`
+	Truncated bool           `json:"truncated,omitempty"` // There is more in it than was listed
 	Error     string         `json:"error,omitempty"`
 }
 
@@ -292,8 +293,8 @@ type FilePutStartRequest struct {
 	ClientID  string `json:"clientId"`
 	RequestID string `json:"requestId"`
 	Path      string `json:"path"`      // Absolute path where file should be written
-	Size      int64  `json:"size"`      // Expected total file size in bytes
-	Mode      string `json:"mode"`      // Optional permission mode, e.g., "0644"
+	Size      int64  `json:"size"`      // Size in bytes. The upload fails unless exactly as many come
+	Mode      string `json:"mode"`      // Optional permission mode, e.g., "0644". An existing file keeps its own without it
 	Force     bool   `json:"force"`     // If true, allow writing to dangerous paths
 	Overwrite bool   `json:"overwrite"` // If true, overwrite existing files
 }
@@ -301,7 +302,7 @@ type FilePutStartRequest struct {
 // FilePutChunk contains a chunk of file data.
 type FilePutChunk struct {
 	RequestID string `json:"requestId"`
-	Offset    int64  `json:"offset"` // Byte offset within the file
+	Offset    int64  `json:"offset"` // Byte offset within the file. Chunks have to come in order
 	Data      []byte `json:"data"`   // Chunk data (base64 encoded in JSON)
 }
 
@@ -316,9 +317,11 @@ type FilePutResult struct {
 	ClientID  string `json:"clientId"`
 	RequestID string `json:"requestId"`
 	OK        bool   `json:"ok"`
-	Path      string `json:"path,omitempty"`
+	Path      string `json:"path,omitempty"` // The file that is written, with links followed
 	Size      int64  `json:"size,omitempty"`
+	Version   string `json:"version,omitempty"` // Of the written file, as in file_get_result
 	Error     string `json:"error,omitempty"`
+	ErrorCode string `json:"errorCode,omitempty"`
 }
 
 // FilePatchStartRequest begins to change parts of a file. The agent answers with

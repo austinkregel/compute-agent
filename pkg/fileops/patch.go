@@ -16,8 +16,8 @@ const (
 	MaxPatchInsert int64 = 32 << 20
 	// maxPatches is how many patches can be open at a time.
 	maxPatches = 8
-	// patchIdleTimeout drops a patch whose sender went away.
-	patchIdleTimeout = 5 * time.Minute
+	// idleTimeout drops a patch or an upload whose sender went away.
+	idleTimeout = 5 * time.Minute
 )
 
 var (
@@ -26,7 +26,7 @@ var (
 	ErrPatchNotFound = errors.New("no patch in progress for this request")
 	ErrPatchExists   = errors.New("a patch is already in progress for this request")
 	ErrPatchesBusy   = errors.New("too many patches in progress")
-	ErrNotRegular    = errors.New("only regular files can be patched")
+	ErrNotRegular    = errors.New("only regular files can be changed")
 	ErrHardLinked    = errors.New("the file has other names (hard links), which would keep the old content")
 )
 
@@ -43,8 +43,8 @@ func Version(info os.FileInfo) string {
 	return fmt.Sprintf("%x-%x-%x", info.Size(), info.ModTime().UnixNano(), fileID(info))
 }
 
-// Patched is what a file is after a patch.
-type Patched struct {
+// Saved is what a file is after it was written.
+type Saved struct {
 	Path    string
 	Size    int64
 	Version string
@@ -71,7 +71,7 @@ type PatchManager struct {
 }
 
 func NewPatchManager() *PatchManager {
-	return &PatchManager{patches: make(map[string]*patch), idleTimeout: patchIdleTimeout}
+	return &PatchManager{patches: make(map[string]*patch), idleTimeout: idleTimeout}
 }
 
 // Start checks a patch before its text is sent, and returns the file it goes to: what path leads
@@ -86,21 +86,15 @@ func (m *PatchManager) Start(requestID, path, version string, edits []Edit, allo
 	if err := allowed(clean); err != nil {
 		return "", err
 	}
-	target, err := filepath.EvalSymlinks(clean)
-	if err != nil {
-		return "", err
-	}
-	if err := allowed(target); err != nil {
-		return "", err
-	}
 	if version == "" {
 		return "", fmt.Errorf("%w: it must name the version of the file it is for", ErrInvalidPatch)
 	}
-	info, err := os.Stat(target)
+	target, err := replaceable(clean, allowed)
 	if err != nil {
 		return "", err
 	}
-	if err := checkPatchable(info); err != nil {
+	info, err := os.Stat(target)
+	if err != nil {
 		return "", err
 	}
 	if Version(info) != version {
@@ -108,15 +102,6 @@ func (m *PatchManager) Start(requestID, path, version string, edits []Edit, allo
 	}
 	total, err := checkEdits(edits, info.Size())
 	if err != nil {
-		return "", err
-	}
-	// Replacing a file only needs rights to its directory. A file that can't be written to
-	// must not be changed that way.
-	file, err := os.OpenFile(target, os.O_WRONLY, 0)
-	if err != nil {
-		return "", err
-	}
-	if err := file.Close(); err != nil {
 		return "", err
 	}
 
@@ -157,21 +142,21 @@ func (m *PatchManager) WriteChunk(requestID string, offset int64, data []byte) e
 }
 
 // Finish applies a patch. It takes as long as copying the file does.
-func (m *PatchManager) Finish(requestID string) (Patched, error) {
+func (m *PatchManager) Finish(requestID string) (Saved, error) {
 	m.mu.Lock()
 	p, exists := m.patches[requestID]
 	m.mu.Unlock()
 	if !exists {
-		return Patched{}, ErrPatchNotFound
+		return Saved{}, ErrPatchNotFound
 	}
 	// Only one caller gets it.
 	if !m.drop(requestID, p) {
-		return Patched{}, ErrPatchNotFound
+		return Saved{}, ErrPatchNotFound
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if int64(len(p.insert)) != p.total {
-		return Patched{}, fmt.Errorf("%w: only %d of %d new bytes came", ErrInvalidPatch, len(p.insert), p.total)
+		return Saved{}, fmt.Errorf("%w: only %d of %d new bytes came", ErrInvalidPatch, len(p.insert), p.total)
 	}
 	return p.apply(m.beforeReplace)
 }
@@ -198,7 +183,45 @@ func (m *PatchManager) drop(requestID string, p *patch) bool {
 	return true
 }
 
-func checkPatchable(info os.FileInfo) error {
+// replaceable follows path to the file it leads to, and makes sure that this file can be replaced
+// by a new version of itself.
+func replaceable(path string, allowed func(string) error) (string, error) {
+	target, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	if err := allowed(target); err != nil {
+		return "", err
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		return "", err
+	}
+	if err := checkReplaceable(info); err != nil {
+		return "", err
+	}
+	// Replacing a file only needs rights to its directory. A file that can't be written to
+	// must not be changed that way.
+	file, err := os.OpenFile(target, os.O_WRONLY, 0)
+	if err != nil {
+		return "", err
+	}
+	return target, file.Close()
+}
+
+// savedAt makes sure that a file that was just put in its place stays there, and describes it.
+func savedAt(path string) (Saved, error) {
+	if err := syncDir(filepath.Dir(path)); err != nil {
+		return Saved{}, fmt.Errorf("the file was changed, but that may not outlast a power cut: %w", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return Saved{}, err
+	}
+	return Saved{Path: path, Size: info.Size(), Version: Version(info)}, nil
+}
+
+func checkReplaceable(info os.FileInfo) error {
 	if info.IsDir() {
 		return ErrIsDirectory
 	}
@@ -235,27 +258,27 @@ func checkEdits(edits []Edit, size int64) (int64, error) {
 	return total, nil
 }
 
-func (p *patch) apply(beforeReplace func()) (Patched, error) {
+func (p *patch) apply(beforeReplace func()) (Saved, error) {
 	old, err := os.Open(p.path)
 	if err != nil {
-		return Patched{}, err
+		return Saved{}, err
 	}
 	defer old.Close()
 	info, err := old.Stat()
 	if err != nil {
-		return Patched{}, err
+		return Saved{}, err
 	}
-	if err := checkPatchable(info); err != nil {
-		return Patched{}, err
+	if err := checkReplaceable(info); err != nil {
+		return Saved{}, err
 	}
 	if Version(info) != p.version {
-		return Patched{}, ErrStale
+		return Saved{}, ErrStale
 	}
 
 	dir := filepath.Dir(p.path)
 	file, err := os.CreateTemp(dir, ".patch-*")
 	if err != nil {
-		return Patched{}, fmt.Errorf("create the new file: %w", err)
+		return Saved{}, fmt.Errorf("create the new file: %w", err)
 	}
 	done := false
 	defer func() {
@@ -265,16 +288,16 @@ func (p *patch) apply(beforeReplace func()) (Patched, error) {
 		}
 	}()
 	if err := p.writeTo(file, old, info.Size()); err != nil {
-		return Patched{}, err
+		return Saved{}, err
 	}
 	if err := keepAttributes(file, old, info); err != nil {
-		return Patched{}, err
+		return Saved{}, err
 	}
 	if err := file.Sync(); err != nil {
-		return Patched{}, fmt.Errorf("sync: %w", err)
+		return Saved{}, fmt.Errorf("sync: %w", err)
 	}
 	if err := file.Close(); err != nil {
-		return Patched{}, fmt.Errorf("close: %w", err)
+		return Saved{}, fmt.Errorf("close: %w", err)
 	}
 	if beforeReplace != nil {
 		beforeReplace()
@@ -282,26 +305,19 @@ func (p *patch) apply(beforeReplace func()) (Patched, error) {
 	// Copying can take a while.
 	now, err := os.Stat(p.path)
 	if err != nil {
-		return Patched{}, err
+		return Saved{}, err
 	}
 	if Version(now) != p.version {
-		return Patched{}, ErrStale
+		return Saved{}, ErrStale
 	}
 	if err := old.Close(); err != nil {
-		return Patched{}, err
+		return Saved{}, err
 	}
 	if err := os.Rename(file.Name(), p.path); err != nil {
-		return Patched{}, fmt.Errorf("replace the file: %w", err)
+		return Saved{}, fmt.Errorf("replace the file: %w", err)
 	}
 	done = true
-	if err := syncDir(dir); err != nil {
-		return Patched{}, fmt.Errorf("the file was changed, but that may not outlast a power cut: %w", err)
-	}
-	now, err = os.Stat(p.path)
-	if err != nil {
-		return Patched{}, err
-	}
-	return Patched{Path: p.path, Size: now.Size(), Version: Version(now)}, nil
+	return savedAt(p.path)
 }
 
 // writeTo writes the patched text of old.
@@ -333,7 +349,7 @@ func (p *patch) writeTo(file, old *os.File, size int64) error {
 	return copyTo(at, size)
 }
 
-// ErrorCode names the reason why reading or patching failed, for clients to act on.
+// ErrorCode names the reason why reading or writing failed, for clients to act on.
 func ErrorCode(err error) string {
 	switch {
 	case errors.Is(err, ErrIsDirectory):
@@ -350,7 +366,11 @@ func ErrorCode(err error) string {
 		return "not_found"
 	case errors.Is(err, ErrHardLinked), errors.Is(err, ErrNotRegular):
 		return "unsupported"
-	case errors.Is(err, ErrInvalidPatch), errors.Is(err, ErrPatchNotFound), errors.Is(err, ErrPatchExists):
+	case errors.Is(err, ErrFileExists):
+		return "exists"
+	case errors.Is(err, ErrInvalidPatch), errors.Is(err, ErrPatchNotFound), errors.Is(err, ErrPatchExists),
+		errors.Is(err, ErrInvalidUpload), errors.Is(err, ErrUploadNotFound), errors.Is(err, ErrUploadInProgress),
+		errors.Is(err, ErrChecksumMismatch), errors.Is(err, ErrInvalidMode):
 		return "invalid"
 	default:
 		return "io"

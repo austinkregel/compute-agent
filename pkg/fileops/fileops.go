@@ -3,8 +3,6 @@
 package fileops
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -13,7 +11,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 )
 
@@ -33,6 +30,8 @@ var (
 	ErrUploadInProgress = errors.New("upload already in progress for this request")
 	ErrUploadNotFound   = errors.New("no upload in progress for this request")
 	ErrChecksumMismatch = errors.New("checksum mismatch")
+	ErrInvalidUpload    = errors.New("invalid upload")
+	ErrFileExists       = errors.New("file exists and overwrite=false")
 )
 
 // --- Path policy ---
@@ -141,204 +140,6 @@ func CheckPathPolicy(absPath string, force bool) error {
 	}
 
 	return nil
-}
-
-// --- Upload session management ---
-
-// UploadSession tracks an in-progress file upload.
-type UploadSession struct {
-	Path         string
-	ExpectedSize int64
-	Mode         os.FileMode
-	TempPath     string
-	File         *os.File
-	BytesWritten int64
-	mu           sync.Mutex
-}
-
-// UploadManager manages concurrent upload sessions.
-type UploadManager struct {
-	sessions map[string]*UploadSession
-	mu       sync.Mutex
-}
-
-// NewUploadManager creates a new upload manager.
-func NewUploadManager() *UploadManager {
-	return &UploadManager{
-		sessions: make(map[string]*UploadSession),
-	}
-}
-
-// StartUpload begins a new upload session.
-func (m *UploadManager) StartUpload(requestID, path string, size int64, modeStr string, force, overwrite bool) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if _, exists := m.sessions[requestID]; exists {
-		return ErrUploadInProgress
-	}
-
-	// Validate and check policy
-	absPath, err := ValidatePath(path)
-	if err != nil {
-		return err
-	}
-	if err := CheckPathPolicy(absPath, force); err != nil {
-		return err
-	}
-
-	// Check if file exists and overwrite is not set
-	if _, err := os.Stat(absPath); err == nil && !overwrite {
-		return fmt.Errorf("file exists and overwrite=false: %s", absPath)
-	}
-
-	// Parse mode
-	mode := os.FileMode(0644)
-	if modeStr != "" {
-		parsed, err := parseMode(modeStr)
-		if err != nil {
-			return err
-		}
-		mode = parsed
-	}
-
-	// Ensure parent directory exists
-	dir := filepath.Dir(absPath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return fmt.Errorf("create parent directory: %w", err)
-	}
-
-	// Create temp file in the same directory for atomic rename
-	tempFile, err := os.CreateTemp(dir, ".upload-*")
-	if err != nil {
-		return fmt.Errorf("create temp file: %w", err)
-	}
-
-	session := &UploadSession{
-		Path:         absPath,
-		ExpectedSize: size,
-		Mode:         mode,
-		TempPath:     tempFile.Name(),
-		File:         tempFile,
-		BytesWritten: 0,
-	}
-	m.sessions[requestID] = session
-	return nil
-}
-
-// WriteChunk writes a chunk to an upload session.
-func (m *UploadManager) WriteChunk(requestID string, offset int64, data []byte) error {
-	m.mu.Lock()
-	session, exists := m.sessions[requestID]
-	m.mu.Unlock()
-
-	if !exists {
-		return ErrUploadNotFound
-	}
-
-	session.mu.Lock()
-	defer session.mu.Unlock()
-
-	// Seek to offset
-	if _, err := session.File.Seek(offset, io.SeekStart); err != nil {
-		return fmt.Errorf("seek: %w", err)
-	}
-
-	// Write data
-	n, err := session.File.Write(data)
-	if err != nil {
-		return fmt.Errorf("write: %w", err)
-	}
-	session.BytesWritten += int64(n)
-
-	return nil
-}
-
-// FinishUpload completes an upload and atomically moves the file to its final location.
-func (m *UploadManager) FinishUpload(requestID, checksum string) (string, int64, error) {
-	m.mu.Lock()
-	session, exists := m.sessions[requestID]
-	if exists {
-		delete(m.sessions, requestID)
-	}
-	m.mu.Unlock()
-
-	if !exists {
-		return "", 0, ErrUploadNotFound
-	}
-
-	session.mu.Lock()
-	defer session.mu.Unlock()
-
-	// Sync and close the temp file
-	if err := session.File.Sync(); err != nil {
-		session.File.Close()
-		os.Remove(session.TempPath)
-		return "", 0, fmt.Errorf("sync: %w", err)
-	}
-
-	// Verify checksum if provided
-	if checksum != "" {
-		if _, err := session.File.Seek(0, io.SeekStart); err != nil {
-			session.File.Close()
-			os.Remove(session.TempPath)
-			return "", 0, fmt.Errorf("seek for checksum: %w", err)
-		}
-		hash := sha256.New()
-		if _, err := io.Copy(hash, session.File); err != nil {
-			session.File.Close()
-			os.Remove(session.TempPath)
-			return "", 0, fmt.Errorf("checksum read: %w", err)
-		}
-		computed := hex.EncodeToString(hash.Sum(nil))
-		if !strings.EqualFold(computed, checksum) {
-			session.File.Close()
-			os.Remove(session.TempPath)
-			return "", 0, ErrChecksumMismatch
-		}
-	}
-
-	session.File.Close()
-
-	// Set permissions before rename
-	if err := os.Chmod(session.TempPath, session.Mode); err != nil {
-		os.Remove(session.TempPath)
-		return "", 0, fmt.Errorf("chmod: %w", err)
-	}
-
-	// Atomic rename
-	if err := os.Rename(session.TempPath, session.Path); err != nil {
-		// On Windows, rename over existing file may fail; try remove+rename
-		if runtime.GOOS == "windows" {
-			os.Remove(session.Path)
-			if err2 := os.Rename(session.TempPath, session.Path); err2 != nil {
-				os.Remove(session.TempPath)
-				return "", 0, fmt.Errorf("rename: %w", err)
-			}
-		} else {
-			os.Remove(session.TempPath)
-			return "", 0, fmt.Errorf("rename: %w", err)
-		}
-	}
-
-	return session.Path, session.BytesWritten, nil
-}
-
-// CancelUpload aborts an upload and cleans up.
-func (m *UploadManager) CancelUpload(requestID string) {
-	m.mu.Lock()
-	session, exists := m.sessions[requestID]
-	if exists {
-		delete(m.sessions, requestID)
-	}
-	m.mu.Unlock()
-
-	if exists {
-		session.mu.Lock()
-		defer session.mu.Unlock()
-		session.File.Close()
-		os.Remove(session.TempPath)
-	}
 }
 
 // --- Delete operation ---

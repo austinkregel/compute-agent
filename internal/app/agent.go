@@ -327,6 +327,7 @@ func New(cfg *config.Config, log *logging.Logger) (*Agent, error) {
 func (a *Agent) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	defer a.uploads.CancelAll()
 	a.ctx = ctx
 
 	errCh := make(chan error, 4)
@@ -749,6 +750,7 @@ func (a *Agent) buildDirListResponse(ctx context.Context, msg transport.DirListR
 		}
 		resp.Path = res.Path
 		resp.Entries = toTransportDirEntries(res.Entries)
+		resp.Truncated = res.Truncated
 		return resp
 
 	case "remote":
@@ -782,6 +784,7 @@ func (a *Agent) buildDirListResponse(ctx context.Context, msg transport.DirListR
 			}
 			resp.Path = res.Path
 			resp.Entries = toTransportDirEntries(res.Entries)
+			resp.Truncated = res.Truncated
 			return resp
 
 		case "smb":
@@ -818,6 +821,7 @@ func (a *Agent) buildDirListResponse(ctx context.Context, msg transport.DirListR
 			}
 			resp.Path = res.Path
 			resp.Entries = toTransportDirEntries(res.Entries)
+			resp.Truncated = res.Truncated
 			return resp
 
 		default:
@@ -1089,15 +1093,17 @@ func (a *Agent) handleFilePutStart(msg transport.FilePutStartRequest) {
 		RequestID: msg.RequestID,
 	}
 
-	err := a.uploads.StartUpload(msg.RequestID, msg.Path, msg.Size, msg.Mode, msg.Force, msg.Overwrite)
+	allowed := func(path string) error { return fileops.CheckPathPolicy(path, msg.Force) }
+	path, err := a.uploads.StartUpload(msg.RequestID, msg.Path, msg.Size, msg.Mode, msg.Overwrite, allowed)
 	if err != nil {
 		result.OK = false
 		result.Error = err.Error()
+		result.ErrorCode = fileops.ErrorCode(err)
 		a.log.Warn("file_put_start failed", "requestId", msg.RequestID, "path", msg.Path, "error", err)
 	} else {
 		result.OK = true
-		result.Path = msg.Path
-		a.log.Info("file_put_start accepted", "requestId", msg.RequestID, "path", msg.Path, "size", msg.Size)
+		result.Path = path
+		a.log.Info("file_put_start accepted", "requestId", msg.RequestID, "path", path, "size", msg.Size)
 	}
 
 	if err := a.transport.Emit("file_put_result", result); err != nil {
@@ -1116,6 +1122,7 @@ func (a *Agent) handleFilePutChunk(msg transport.FilePutChunk) {
 			RequestID: msg.RequestID,
 			OK:        false,
 			Error:     err.Error(),
+			ErrorCode: fileops.ErrorCode(err),
 		}
 		_ = a.transport.Emit("file_put_result", result)
 	}
@@ -1128,16 +1135,18 @@ func (a *Agent) handleFilePutFinish(msg transport.FilePutFinishRequest) {
 		RequestID: msg.RequestID,
 	}
 
-	path, size, err := a.uploads.FinishUpload(msg.RequestID, msg.Checksum)
+	saved, err := a.uploads.FinishUpload(msg.RequestID, msg.Checksum)
 	if err != nil {
 		result.OK = false
 		result.Error = err.Error()
+		result.ErrorCode = fileops.ErrorCode(err)
 		a.log.Warn("file_put_finish failed", "requestId", msg.RequestID, "error", err)
 	} else {
 		result.OK = true
-		result.Path = path
-		result.Size = size
-		a.log.Info("file_put_finish completed", "requestId", msg.RequestID, "path", path, "size", size)
+		result.Path = saved.Path
+		result.Size = saved.Size
+		result.Version = saved.Version
+		a.log.Info("file_put_finish completed", "requestId", msg.RequestID, "path", saved.Path, "size", saved.Size)
 	}
 
 	if err := a.transport.Emit("file_put_result", result); err != nil {

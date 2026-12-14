@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -43,6 +44,34 @@ func TestBuildDirListResponse_Local_SuccessAndSorting(t *testing.T) {
 	}
 	if resp.Entries[1].Type != "dir" || resp.Entries[1].Name != "bdir" {
 		t.Fatalf("expected second entry bdir dir, got %+v", resp.Entries[1])
+	}
+}
+
+func TestBuildDirListResponse_Local_SaysWhenThereIsMore(t *testing.T) {
+	tmp := t.TempDir()
+	a := newTestAgentForDirList(t, &config.Config{ClientID: "cid"})
+	list := func() transport.DirListResponse {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		resp := a.buildDirListResponse(ctx, transport.DirListRequest{RequestID: "r1", Path: tmp})
+		if resp.Error != "" {
+			t.Fatal(resp.Error)
+		}
+		return resp
+	}
+	for i := range 5000 {
+		if err := os.WriteFile(filepath.Join(tmp, fmt.Sprint(i)), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if resp := list(); resp.Truncated || len(resp.Entries) != 5000 {
+		t.Errorf("all of it: %d entries, truncated %v", len(resp.Entries), resp.Truncated)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "one more"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if resp := list(); !resp.Truncated || len(resp.Entries) != 5000 {
+		t.Errorf("too much of it: %d entries, truncated %v", len(resp.Entries), resp.Truncated)
 	}
 }
 

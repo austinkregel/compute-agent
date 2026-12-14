@@ -158,3 +158,81 @@ func TestPatch_RefusesPipes(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// What is uploaded over a file leaves it whose it is and who may do what with it, as a program
+// stays one that can be run.
+func TestUpload_KeepsPermissionsAttributesAndGroup(t *testing.T) {
+	path, _ := patchFile(t, "#!/bin/sh")
+	if err := os.Chmod(path, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	noted := unix.Setxattr(path, "user.note", []byte("kept"), 0) == nil
+	group := os.Getgid()
+	groups, err := os.Getgroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, other := range groups {
+		if other != group && os.Chown(path, -1, other) == nil {
+			group = other
+			break
+		}
+	}
+	if _, err := put(NewUploadManager(), path, "#!/bin/bash", ""); err != nil {
+		t.Fatal(err)
+	}
+	check(t, path, "#!/bin/bash")
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode() != 0o750 {
+		t.Errorf("mode = %v", info.Mode())
+	}
+	if got := int(info.Sys().(*syscall.Stat_t).Gid); got != group {
+		t.Errorf("group %d became %d", group, got)
+	}
+	note := make([]byte, 10)
+	if size, err := unix.Getxattr(path, "user.note", note); noted && (err != nil || string(note[:size]) != "kept") {
+		t.Errorf("the attribute is gone: %v", err)
+	}
+
+	// Unless the upload names a mode.
+	if _, err := put(NewUploadManager(), path, "x", "0600"); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode() != 0o600 {
+		t.Errorf("mode = %v, %v", info.Mode(), err)
+	}
+	fresh := path + ".new"
+	if _, err := put(NewUploadManager(), fresh, "x", ""); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(fresh); err != nil || info.Mode() != newFileMode {
+		t.Errorf("mode of a new file = %v, %v", info.Mode(), err)
+	}
+}
+
+func TestUpload_RefusesWhatCantBeReplacedSafely(t *testing.T) {
+	path, _ := patchFile(t, "abc")
+	if err := os.Link(path, path+".2"); err != nil {
+		t.Skipf("no hard links here: %v", err)
+	}
+	if _, err := put(NewUploadManager(), path, "x", ""); !errors.Is(err, ErrHardLinked) {
+		t.Errorf("a file with another name: %v", err)
+	}
+	check(t, path, "abc")
+	if os.Getuid() == 0 {
+		return
+	}
+	if err := os.Remove(path + ".2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := put(NewUploadManager(), path, "x", ""); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("a file that can't be written to: %v", err)
+	}
+	check(t, path, "abc")
+}

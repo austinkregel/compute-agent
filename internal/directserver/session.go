@@ -113,6 +113,7 @@ func (s *Session) dispatch(event string, data json.RawMessage) {
 }
 
 func (s *Session) close() {
+	s.uploads.CancelAll()
 	s.shellMu.Lock()
 	ids := make([]string, 0, len(s.shells))
 	for id := range s.shells {
@@ -168,6 +169,24 @@ func (s *Session) confine(p string) (string, error) {
 	return clean, nil
 }
 
+// mayWrite decides about a file that is to be written. It is asked twice, also with the links of
+// the path followed. A root can be behind a link itself.
+func (s *Session) mayWrite() func(string) error {
+	roots := slices.Clone(s.roots)
+	for _, root := range s.roots {
+		if real, err := filepath.EvalSymlinks(root); err == nil {
+			roots = append(roots, real)
+		}
+	}
+	return func(path string) error {
+		if err := dirbrowse.EnforceAllowedRoots(path, roots); err != nil {
+			return err
+		}
+		// Never with force, whatever the message says.
+		return fileops.CheckPathPolicy(path, false)
+	}
+}
+
 // --- file handlers ---
 
 func (s *Session) handleDirList(data json.RawMessage) {
@@ -209,6 +228,7 @@ func (s *Session) handleDirList(data json.RawMessage) {
 	}
 	resp.Path = clean
 	resp.Entries = toEntries(res.Entries)
+	resp.Truncated = res.Truncated
 	s.emit("dir_list_response", resp)
 }
 
@@ -344,25 +364,20 @@ func (s *Session) handleFilePutStart(data json.RawMessage) {
 		return
 	}
 	result := transport.FilePutResult{ClientID: s.clientID, RequestID: msg.RequestID}
-	clean, err := s.confine(msg.Path)
-	if err != nil {
-		result.Error = err.Error()
-		s.emit("file_put_result", result)
-		return
-	}
 	if s.maxBytes > 0 && msg.Size > s.maxBytes {
 		result.Error = fmt.Sprintf("upload size %d exceeds limit %d", msg.Size, s.maxBytes)
 		s.emit("file_put_result", result)
 		return
 	}
-	// force is forced off — never escalate past the dangerous-path guards.
-	if err := s.uploads.StartUpload(msg.RequestID, clean, msg.Size, msg.Mode, false, msg.Overwrite); err != nil {
+	path, err := s.uploads.StartUpload(msg.RequestID, msg.Path, msg.Size, msg.Mode, msg.Overwrite, s.mayWrite())
+	if err != nil {
 		result.Error = err.Error()
+		result.ErrorCode = fileops.ErrorCode(err)
 		s.emit("file_put_result", result)
 		return
 	}
 	result.OK = true
-	result.Path = clean
+	result.Path = path
 	s.emit("file_put_result", result)
 }
 
@@ -378,6 +393,7 @@ func (s *Session) handleFilePutChunk(data json.RawMessage) {
 			RequestID: msg.RequestID,
 			OK:        false,
 			Error:     err.Error(),
+			ErrorCode: fileops.ErrorCode(err),
 		})
 	}
 }
@@ -388,15 +404,17 @@ func (s *Session) handleFilePutFinish(data json.RawMessage) {
 		return
 	}
 	result := transport.FilePutResult{ClientID: s.clientID, RequestID: msg.RequestID}
-	path, size, err := s.uploads.FinishUpload(msg.RequestID, msg.Checksum)
+	saved, err := s.uploads.FinishUpload(msg.RequestID, msg.Checksum)
 	if err != nil {
 		result.Error = err.Error()
+		result.ErrorCode = fileops.ErrorCode(err)
 		s.emit("file_put_result", result)
 		return
 	}
 	result.OK = true
-	result.Path = path
-	result.Size = size
+	result.Path = saved.Path
+	result.Size = saved.Size
+	result.Version = saved.Version
 	s.emit("file_put_result", result)
 }
 
@@ -405,22 +423,7 @@ func (s *Session) handleFilePatchStart(data json.RawMessage) {
 	if err := json.Unmarshal(data, &msg); err != nil {
 		return
 	}
-	// The path is asked about twice, also with its links followed. A root can be behind
-	// a link itself.
-	roots := slices.Clone(s.roots)
-	for _, root := range s.roots {
-		if real, err := filepath.EvalSymlinks(root); err == nil {
-			roots = append(roots, real)
-		}
-	}
-	allowed := func(path string) error {
-		if err := dirbrowse.EnforceAllowedRoots(path, roots); err != nil {
-			return err
-		}
-		// Never with force, whatever the message says.
-		return fileops.CheckPathPolicy(path, false)
-	}
-	path, err := s.patches.Start(msg.RequestID, msg.Path, msg.Version, msg.Edits, allowed)
+	path, err := s.patches.Start(msg.RequestID, msg.Path, msg.Version, msg.Edits, s.mayWrite())
 	if err != nil {
 		s.failPatch(msg.RequestID, err)
 		return

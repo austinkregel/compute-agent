@@ -210,3 +210,103 @@ func TestSession_PatchesNothingOutsideOfItsRoots(t *testing.T) {
 		t.Errorf("a root behind a link: %v", got)
 	}
 }
+
+func TestSession_UploadsAFileAndPatchesIt(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "notes.txt")
+	write(t, path, "as it was")
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := connect(t, root)
+
+	c.send("file_put_start", map[string]any{"path": path, "size": 7, "overwrite": true})
+	if got := c.answer("file_put_result"); got["ok"] != true {
+		t.Fatalf("start = %v", got)
+	}
+	c.send("file_put_chunk", chunk(0, "one "))
+	c.send("file_put_finish", map[string]any{})
+	if got := c.answer("file_put_result"); got["ok"] != false || got["errorCode"] != "invalid" {
+		t.Fatalf("with a part missing: %v", got)
+	}
+	holds(t, path, "as it was")
+
+	c.send("file_put_start", map[string]any{"path": path, "size": 7, "overwrite": true})
+	c.answer("file_put_result")
+	c.send("file_put_chunk", chunk(0, "one "))
+	c.send("file_put_chunk", chunk(4, "two"))
+	c.send("file_put_finish", map[string]any{})
+	saved := c.answer("file_put_result")
+	if saved["ok"] != true || saved["version"] == nil {
+		t.Fatalf("finish = %v", saved)
+	}
+	holds(t, path, "one two")
+	if info, err := os.Stat(path); err != nil || info.Mode() != 0o600 {
+		t.Errorf("mode = %v, %v", info.Mode(), err)
+	}
+
+	// The version that an upload answers with is one to go on from.
+	c.send("file_patch_start", map[string]any{
+		"path": path, "version": saved["version"], "edits": []any{map[string]any{"offset": 7, "insertLen": 6}},
+	})
+	c.answer("file_patch_ready")
+	c.send("file_patch_chunk", chunk(0, " three"))
+	c.send("file_patch_finish", map[string]any{})
+	if got := c.answer("file_patch_result"); got["ok"] != true {
+		t.Fatalf("patch = %v", got)
+	}
+	holds(t, path, "one two three")
+}
+
+func TestSession_UploadsNothingOutsideOfItsRoots(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	secret := filepath.Join(outside, "secret")
+	write(t, secret, "as it was")
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(secret, link); err != nil {
+		t.Skipf("no links here: %v", err)
+	}
+	c := connect(t, root)
+	for _, path := range []string{secret, link, filepath.Join(outside, "new"), filepath.Join(root, "..", "new")} {
+		c.send("file_put_start", map[string]any{"path": path, "size": 1, "overwrite": true, "force": true})
+		if got := c.answer("file_put_result"); got["ok"] != false {
+			t.Errorf("%s: %v", path, got)
+		}
+	}
+	holds(t, secret, "as it was")
+}
+
+func TestSession_LeavesNothingBehindWhenItEnds(t *testing.T) {
+	root := t.TempDir()
+	c := connect(t, root)
+	c.send("file_put_start", map[string]any{"path": filepath.Join(root, "new"), "size": 10})
+	if got := c.answer("file_put_result"); got["ok"] != true {
+		t.Fatalf("start = %v", got)
+	}
+	if names, err := os.ReadDir(root); err != nil || len(names) != 1 {
+		t.Fatalf("while it is uploaded: %v, %v", names, err)
+	}
+	c.conn.Close(websocket.StatusNormalClosure, "")
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		names, err := os.ReadDir(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(names) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("left behind: %v", names)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func holds(t *testing.T, path, want string) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != want {
+		t.Fatalf("%s has %q, want %q: %v", path, got, want, err)
+	}
+}

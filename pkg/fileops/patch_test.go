@@ -47,23 +47,25 @@ func check(t *testing.T, path, want string) {
 	if string(got) != want {
 		t.Fatalf("the file has %d bytes %.80q, want %d bytes %.80q", len(got), got, len(want), want)
 	}
-	left, err := filepath.Glob(filepath.Join(filepath.Dir(path), ".patch-*"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(left) > 0 {
-		t.Fatalf("left behind: %v", left)
+	for _, names := range []string{".patch-*", ".upload-*"} {
+		left, err := filepath.Glob(filepath.Join(filepath.Dir(path), names))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(left) > 0 {
+			t.Fatalf("left behind: %v", left)
+		}
 	}
 }
 
 // send does what a client does.
-func send(m *PatchManager, path, version string, edits []Edit, text string) (Patched, error) {
+func send(m *PatchManager, path, version string, edits []Edit, text string) (Saved, error) {
 	if _, err := m.Start("r", path, version, edits, anywhere); err != nil {
-		return Patched{}, err
+		return Saved{}, err
 	}
 	for at := 0; at < len(text); at += 7 {
 		if err := m.WriteChunk("r", int64(at), []byte(text[at:min(at+7, len(text))])); err != nil {
-			return Patched{}, err
+			return Saved{}, err
 		}
 	}
 	return m.Finish("r")

@@ -16,6 +16,10 @@ import (
 // accessList is where Linux keeps a file's access control list.
 const accessList = "system.posix_acl_access"
 
+// systemAttributes are the ones that macOS gives files by itself, to note which program wrote
+// them and which may read them. Nobody else can set them, and a new file gets its own.
+var systemAttributes = []string{"com.apple.provenance", "com.apple.macl"}
+
 // fileID is the file's inode, which is another one once the file was replaced.
 func fileID(info os.FileInfo) uint64 {
 	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
@@ -32,7 +36,8 @@ func hardLinks(info os.FileInfo) uint64 {
 }
 
 // keepAttributes gives a file that replaces another one its owner, permissions and extended
-// attributes (among them access control lists). It fails rather than leave one of them out.
+// attributes (among them access control lists), other than the systemAttributes. It fails rather
+// than leave one of them out.
 func keepAttributes(file, old *os.File, info os.FileInfo) error {
 	want, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
@@ -65,6 +70,9 @@ func keepAttributes(file, old *os.File, info os.FileInfo) error {
 		}
 	}
 	for _, name := range names {
+		if slices.Contains(systemAttributes, name) {
+			continue
+		}
 		value, err := attribute(old, name)
 		if err != nil {
 			return fmt.Errorf("read the attribute %s: %w", name, err)
