@@ -1,28 +1,31 @@
-# Go Agent
+# Compute Agent
 
-This directory contains the Go server monitoring agent and produces a single self-contained binary that runs on Linux (amd64/arm64/armv7), macOS (amd64/arm64), and Windows (amd64).
+The Go agent that runs on managed machines. It keeps an outbound WebSocket connection to the control plane, so the machine stays reachable behind NAT. It is a single binary for Linux (amd64/arm64/armv7), macOS (amd64/arm64), Windows (amd64) and Android (arm64).
 
 ## Features
 
-- Socket.IO control-plane connection with HMAC (`clientId`, `ts`, `sig`) auth.
-- Periodic telemetry (`cpu`, `mem`, `load`, `uptime`) via gopsutil.
-- OS update availability telemetry (best-effort) with periodic 12h refresh + manual refresh trigger from dashboard.
-- Remote shell with PTY (`creack/pty` on Unix, pipe fallback on Windows).
+- Outbound WebSocket connection to `/ws/agent`, authenticated with HMAC (`clientId`, `ts`, `sig`). Commands from the control plane are signed, and signature verification cannot be disabled.
+- Telemetry: CPU, memory, load, disks, network, battery, thermal, and OS update status.
+- Remote shell (PTY on Unix, pipes on Windows) and allow-listed command execution.
 - Login terminals on Linux and macOS that keep running when the agent, its supervisor, Docker or the control plane restarts (see [Login terminals](#login-terminals)).
-- `admin_run` command executor with allow-list and per-command timeouts.
-- GitHub authorized_keys sync (`sync_keys`) with atomic append semantics.
+- Directory browsing (local, SSH, SMB), file transfer and management, and log tailing.
+- Docker and Swarm inventory, container logs, compose scanning, and Swarm init/join/leave.
+- GitHub SSH key sync into `authorized_keys`.
+- Optional kiosk display, direct mode (an inbound listener for a trusted IDE client), and SMS bridging on Android.
+- Self-update from GitHub releases.
+
+See [`ADMIN_REQUIREMENTS.md`](ADMIN_REQUIREMENTS.md) for the privileges each feature needs and the guards on command execution.
 
 ## Building
 
 ```bash
-cd agent
 make build          # builds ./dist/compute-agent with kiosk support (CGO_ENABLED=1)
 make build-headless # builds ./dist/compute-agent without kiosk (CGO_ENABLED=0)
 make build-all      # cross-compiles headless binaries for all supported targets
 make build-android  # android/arm64 for phone-class agents (needs NDK; see below)
 ```
 
-Build flags are configured in `Makefile`. Cross compilation uses `CGO_ENABLED=0`; for PTY support on macOS you may need Xcode command line tools installed.
+Building needs Go 1.24 or newer. Build flags are configured in `Makefile`, and `make test` runs the tests with `CGO_ENABLED=0`. Run these commands from this directory.
 
 ### Android (phone-class agents)
 
@@ -45,7 +48,7 @@ Because `GOOS=android` also satisfies Go's `linux` build tag, the GTK WebView
 files in `internal/kiosk` carry explicit `!android` guards; the kiosk stub is
 used on Android instead.
 
-Deploying without root (binaries may be executed from `/data/local/tmp`):
+The usual way to run the agent on a phone is through the companion app, which packages the `build-android` binary inside the APK and supervises it (see `app/README.md`, next to this directory in the full Compute Agent checkout). For testing without the app, you can run the binary over `adb` from `/data/local/tmp`, without root:
 
 ```bash
 adb push dist/compute-agent-android-arm64 /data/local/tmp/compute-agent/compute-agent
@@ -57,12 +60,12 @@ adb shell 'cd /data/local/tmp/compute-agent && \
 ```
 
 Set `telephony.enabled` plus the `companionToken` shown by the companion app
-(see `app/README.md`) to expose the phone's SMS to the control plane.
+to expose the phone's SMS to the control plane.
 
 Battery and thermal telemetry come from the companion app rather than sysfs.
 `battery_android.go` and `thermal_android.go` replace the sysfs collectors
 (which are excluded from the build via `linux && !android`) and read through
-`telemetry.SetHostProvider`, wired to the companion in `agent/internal/app`.
+`telemetry.SetHostProvider`, wired to the companion in `internal/app`.
 This is not a fallback: an app-uid process cannot open `/sys/class/power_supply`
 or `/sys/class/thermal` on a stock device at all, so the companion is the only
 path to that data — and it yields more than sysfs would, including charge
@@ -70,7 +73,9 @@ cycle count. The Docker probe still finds no daemon and degrades gracefully.
 
 ## Release Artifacts
 
-The CI pipeline produces two variants for each platform/architecture combination:
+Pushing a `v*` tag publishes a GitHub release. Each binary is archived as `<name>-<tag>.tar.gz` (`.zip` on Windows), with a `checksums.txt` alongside. The release also carries `backup-agent-*` copies so that agents installed before the rename can still self-update.
+
+Most platforms have two variants:
 
 - **Headless**: For servers, VMs, containers, and headless environments. Built with `CGO_ENABLED=0` (no GUI dependencies).
 - **Kiosk**: For desktop/display machines with kiosk mode support. Built with `CGO_ENABLED=1` (requires GUI libraries).
@@ -110,44 +115,34 @@ No additional runtime requirements (WebKit is included with macOS).
 | --- | --- | --- |
 | x86_64 (amd64) | `compute-agent-windows-amd64.exe` | `compute-agent-windows-amd64-kiosk.exe` |
 
-**Kiosk runtime requirements**: Microsoft Edge browser (included with Windows 10/11).
+**Kiosk runtime requirements**: Microsoft Edge (included with Windows 10/11) or Google Chrome.
+
+### Android
+
+`compute-agent-android-arm64` (headless only).
 
 ## Configuration
 
-The agent reads JSON configuration (default `agent-config.json`, override with `--config`). Important fields:
+The agent reads a JSON config file: `./agent-config.json` by default, or the path given by `--config` or `CLIENT_CONFIG_PATH`. `clientId`, `serverUrl` and `authToken` are required. Everything else has a default.
 
 ```json
 {
   "clientId": "your-computer-hostname",
-  "serverUrl": "https://example.com:8443/",
+  "serverUrl": "wss://example.com:8443",
   "authToken": "shared-secret",
   "statsIntervalSec": 60,
-  "updateCheckEnabled": true,
-  "updateCheckIntervalHours": 12,
   "admin": {
     "enableShell": true,
     "allowedCommands": ["uptime", "echo", "crontab -l"],
     "maxConcurrent": 2,
     "defaultTimeoutSec": 30
   },
-  "transport": {
-    "skipTlsVerify": false,
-    "path": "/socket.io"
-  },
-  "openHardwareMonitorPort": 8085,
-  "shell": {
-    "command": "/bin/bash",
-    "args": ["-l"],
-    "idleTimeoutSec": 60,
-    "login": true,
-    "passwordless": []
-  },
   "dirBrowse": {
-    "allowedRoots": [],
+    "allowedRoots": ["/srv"],
     "sshHostKeyPolicy": "known_hosts",
     "smbProfiles": {
       "nas": {
-        "username": "WORKGROUP\\\\backup",
+        "username": "backup",
         "password": "REDACTED",
         "domain": "WORKGROUP"
       }
@@ -156,19 +151,51 @@ The agent reads JSON configuration (default `agent-config.json`, override with `
 }
 ```
 
+The agent always connects to `transport.path` (default `/ws/agent`), replacing any path in `serverUrl`.
+
+| Section | Purpose (defaults) |
+| --- | --- |
+| `statsIntervalSec`, `heartbeatIntervalSec`, `pongTimeoutSec` | Timing (`60`, `20`, `90`) |
+| `updateCheckEnabled`, `updateCheckIntervalHours` | OS update checks (`true`, `12`) |
+| `admin` | Command execution and shell guards; shell is off and the allow list is empty, which denies everything. See [`ADMIN_REQUIREMENTS.md`](ADMIN_REQUIREMENTS.md) |
+| `transport` | `path`, `skipTlsVerify`, `maxClockSkewSec` (`/ws/agent`, `false`, `300`) |
+| `logging` | `file`, `level` (`./agent.log`, `info`) |
+| `shell` | `command`, `args`, `idleTimeoutSec` (`/bin/bash -l`, or `cmd.exe /Q` on Windows; `60`), and `login`, `passwordless` for [login terminals](#login-terminals) (`true`, none) |
+| `dirBrowse` | Browse roots and SSH/SMB settings. Empty `allowedRoots` leaves listing unrestricted |
+| `docker` | `enabled`, `socketPath` (`true`) |
+| `alerts` | Kernel log alerts (enabled on Linux only) |
+| `connectivity` | DNS and TCP liveness probes |
+| `openHardwareMonitorPort` | Windows thermal source (`8085`) |
+| `kiosk` | See [Kiosk Mode](#kiosk-mode) |
+| `directMode` | See [Direct mode](#direct-mode) |
+| `telephony` | Android companion bridge: `enabled`, `companionAddr`, `companionToken` |
+
+The full set of fields is in [`pkg/config/config.go`](pkg/config/config.go).
+
 Environment overrides:
 
 | Variable | Effect |
 | --- | --- |
 | `CLIENT_ID`, `SERVER_URL`, `AUTH_TOKEN` | override identity and endpoint |
-| `STATS_INTERVAL_SEC`, `HEARTBEAT_INTERVAL_SEC` | runtime tuning |
+| `STATS_INTERVAL_SEC`, `HEARTBEAT_INTERVAL_SEC`, `PONG_TIMEOUT_SEC` | runtime tuning |
 | `UPDATE_CHECK_ENABLED`, `UPDATE_CHECK_INTERVAL_HOURS` | OS update check tuning |
 | `ADMIN_ALLOWED_COMMANDS` | comma-separated allow list |
 | `AGENT_SKIP_TLS_VERIFY` | `true/false` to bypass TLS verification (dev only) |
 | `AGENT_LOGIN_ENABLED` | `true/false`, whether login terminals are offered (the container image sets `false`) |
 | `AGENT_LOGIN_PASSWORDLESS` | comma-separated accounts whose login terminals open without a password |
+| `AGENT_DOCKER_ENABLED`, `AGENT_DOCKER_SOCKET` | Docker integration |
 | `OHM_PORT` | override OpenHardwareMonitor HTTP port (Windows thermal) |
+| `LOG_FILE` | log file path; takes precedence over `logging.file` |
 | `CLIENT_CONFIG_PATH` | alternate config path (also `--config`) |
+
+### Direct mode
+
+Direct mode is an optional inbound WSS listener that lets a trusted IDE client reach the agent over a private network, without going through the control plane. It exposes only file and shell operations. It is disabled by default and will not start without all of:
+
+- `directMode.listenAddr`
+- `directMode.tlsCertFile` and `directMode.tlsKeyFile`
+- `directMode.allowedRoots` (or `dirBrowse.allowedRoots`)
+- `directMode.oidc.issuer` and `directMode.oidc.audience`
 
 ### Windows thermal telemetry (OpenHardwareMonitor)
 
@@ -195,7 +222,17 @@ Notes:
 ./dist/compute-agent --config /etc/compute-agent/config.json
 ```
 
-The binary logs to stdout and to the file configured via `logging.file`. Service managers (systemd, supervisord, etc.) can run the binary directly with the desired config file.
+The binary logs to stdout and to the file configured via `logging.file`, which rotates at 10 MiB. `--version` prints the build version. Service managers can run the binary directly with the desired config file.
+
+### Linux (supervisord)
+
+`sudo ./install.sh [client-id] [server-url] [auth-token]` installs supervisord, copies the binary (from `./dist/compute-agent` or `./compute-agent`) to `/opt/agent`, writes a config, and starts the program. [`compute-agent.supervisord.conf`](compute-agent.supervisord.conf) is the equivalent supervisor program file for manual installs.
+
+The config it writes turns the shell on and leaves `admin.allowedCommands` empty, so list the commands you want `admin_run` to accept.
+
+### Windows service
+
+See [`docs/WINDOWS_SERVICE.md`](docs/WINDOWS_SERVICE.md).
 
 ## Login terminals
 
@@ -349,8 +386,10 @@ File access defaults deliberately narrow: only `/data`, plus `/host` when the
 host filesystem is mounted there (`-v /:/host:ro`). Widen it explicitly rather
 than by mounting more into the container.
 
-Self-update is disabled in the container: the binary lives in a read-only image
-layer, so a new agent version arrives as a new image.
+A container [updates itself](#updating) like any other install. The replacement
+binary lives in the container, so recreating it brings back the image's version,
+which updates again when it connects. Pull a newer image to move the starting
+version forward. OS update checks are turned off in the rendered config.
 
 ### Home Assistant
 
@@ -402,7 +441,7 @@ Add the kiosk configuration to `agent-config.json`:
 | --- | --- | --- |
 | `enabled` | `false` | Enable kiosk mode |
 | `listenAddr` | `127.0.0.1:0` | Local HTTP/WS server address (ephemeral port by default) |
-| `fullscreen` | `true` | Open window in fullscreen mode |
+| `fullscreen` | `false` | Open window in fullscreen mode |
 | `defaultKind` | `page` | What to display on a cold start: `page`, `dashboard`, or `blank` |
 | `defaultLayout` | `system` | Page layout used when `defaultKind` is `page` |
 
@@ -420,16 +459,15 @@ news, and crypto data over the public internet.
 
 ### Dashboard Control
 
-When kiosk mode is enabled and the agent is connected, the dashboard's Actions view shows kiosk controls:
+Each machine has a kiosk page in the dashboard (`/client/<clientId>/kiosk`) that can set the display to:
 
-- **Blank**: Show a blank screen
-- **Message**: Display a title and message
-- **URL**: Load a web page in an iframe
+- **Page**: a widget layout, built from a preset or edited on a grid
+- **Dashboard**: live host stats
+- **Blank**: an empty screen
+- **Message**: a title and message
+- **URL**: a web page in an iframe
 
-The kiosk status indicator shows:
-- Green dot: Kiosk connected and displaying content
-- Yellow dot: Kiosk running but not connected
-- Gray dot: Kiosk offline or not enabled
+It can also switch the agent between the headless and kiosk variants. The status indicator is green when the kiosk is connected, yellow when it is running but not connected, and gray when it is offline.
 
 ### Security
 
@@ -438,15 +476,8 @@ The kiosk status indicator shows:
 - All kiosk commands from the dashboard are signed (same mechanism as shell commands)
 - URL content is restricted to `http://` and `https://` schemes only
 
-## Packaging
+## Updating
 
-- **Docker**: `Dockerfile` builds the published `ghcr.io/austinkregel/compute-agent` image (see [Running in Docker](#running-in-docker)); `make docker-build` builds it locally.
-- **Install/update scripts**: `install.sh` and `update-manager.sh` now target the Go binary (see repo root).
-- **pkg**: not required; the Go binary is already single-file. Use `make build-all` for release artifacts.
+A release build checks GitHub for a newer release each time it connects to the control plane, and installs it. Builds with `dev` in the version skip this check. The control plane can also ask an agent to update or to switch variants; its `/github-version-release` webhook, which the release workflow can notify, sends that request to every connected agent.
 
-
-
-
-
-
-
+Either way the agent downloads the latest release for its platform, checks it against `checksums.txt` when the release has one, swaps the binary and restarts. It needs write access to its own binary and install directory.

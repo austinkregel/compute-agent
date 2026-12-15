@@ -164,9 +164,9 @@ render_config() {
 # collectors
 # ---------------------------------------------------------------------------
 
-# Values shared by both collectors. The container agent never self-updates: the
-# binary lives in a read-only image layer, so a new version arrives as a new
-# image, not as a downloaded replacement.
+# Values shared by both collectors. updateCheckEnabled covers OS package updates
+# only, which in here would describe the image, not the machine. The agent still
+# updates its own binary (see "Updating" in README.md).
 collect_common_defaults() {
   CFG_UPDATE_CHECK="false"
   CFG_LOG_FILE="/data/agent.log"
