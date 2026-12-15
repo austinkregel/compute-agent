@@ -278,6 +278,26 @@ a client shows output up to there without acting on it, or it would answer again
 programs asked the terminal long ago. Only the person who opened a terminal, as named
 in the signed command, can list or attach to it.
 
+## Game streaming
+
+When Sunshine runs on the machine, the `sunshine` capability says so, and where a Moonlight
+client reaches it, so that nobody has to type an address:
+
+```json
+"sunshine": {"state": "enabled", "meta": {"address": "192.168.1.20", "port": 47989, "hostname": "argon", "gamestreamVersion": "7.1.431.-1"}}
+```
+
+`hostname` is the name Sunshine gives itself; `gamestreamVersion` is the GameStream version it
+answers as, not Sunshine's own.
+
+- On each telemetry tick the agent asks Sunshine for its `serverinfo` on
+  `http://127.0.0.1:47989`, the default port, and waits up to 2 seconds. A Sunshine on another
+  port isn't found.
+- `address` is the one this machine sends from to reach the control plane: a client on the same
+  network reaches it there. Over a VPN to the control plane it is the VPN's address. With the
+  control plane on this machine it isn't known, and the capability says so.
+- Otherwise the capability is `unavailable`, and its `detail` says why.
+
 ## Writing files
 
 With `file_put_*` a client writes a whole file.
