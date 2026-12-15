@@ -14,7 +14,7 @@ import (
 
 // What Sunshine answers on /serverinfo, cut short.
 const sunshineAnswer = `<?xml version="1.0" encoding="utf-8"?>
-<root status_code="200"><hostname>argon</hostname><appversion>7.1.431.-1</appversion><GfeVersion>3.23.0.74</GfeVersion><state>SUNSHINE_SERVER_FREE</state></root>`
+<root status_code="200"><hostname>studio</hostname><appversion>7.1.431.-1</appversion><GfeVersion>3.23.0.74</GfeVersion><state>SUNSHINE_SERVER_FREE</state></root>`
 
 func sunshineAt(t *testing.T, answer func(w http.ResponseWriter)) sunshineCap {
 	t.Helper()
@@ -50,7 +50,7 @@ func TestSunshineCap_Answers(t *testing.T) {
 	if info.State != capability.StateEnabled {
 		t.Fatalf("state %q: %s", info.State, info.Detail)
 	}
-	want := map[string]any{"address": "192.168.1.20", "port": 47989, "hostname": "argon", "gamestreamVersion": "7.1.431.-1"}
+	want := map[string]any{"address": "192.168.1.20", "port": 47989, "hostname": "studio", "gamestreamVersion": "7.1.431.-1"}
 	for k, v := range want {
 		if info.Meta[k] != v {
 			t.Errorf("meta[%q] = %v, want %v", k, info.Meta[k], v)

@@ -284,7 +284,7 @@ When Sunshine runs on the machine, the `sunshine` capability says so, and where 
 client reaches it, so that nobody has to type an address:
 
 ```json
-"sunshine": {"state": "enabled", "meta": {"address": "192.168.1.20", "port": 47989, "hostname": "argon", "gamestreamVersion": "7.1.431.-1"}}
+"sunshine": {"state": "enabled", "meta": {"address": "192.168.1.20", "port": 47989, "hostname": "studio", "gamestreamVersion": "7.1.431.-1"}}
 ```
 
 `hostname` is the name Sunshine gives itself; `gamestreamVersion` is the GameStream version it
