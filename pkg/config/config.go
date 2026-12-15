@@ -42,7 +42,7 @@ type Config struct {
 
 // DirectModeConfig configures the optional inbound listener that lets a trusted
 // IDE client (the rebase desktop app) connect to the agent directly over a
-// private network, bypassing the control plane. See docs/DIRECT_MODE.md.
+// private network, bypassing the control plane. See "Direct mode" in README.md.
 //
 // SAFETY: this is the agent's only inbound, network-facing surface. It is
 // disabled by default and refuses to start unless TLS, OIDC, allowed roots, and
@@ -122,7 +122,7 @@ type KioskConfig struct {
 	Enabled bool `json:"enabled"`
 	// ListenAddr is the address for the local kiosk HTTP/WS server (default "127.0.0.1:0" for ephemeral port).
 	ListenAddr string `json:"listenAddr"`
-	// Fullscreen opens the WebView in fullscreen mode (default true).
+	// Fullscreen opens the WebView in fullscreen mode (default false).
 	Fullscreen bool `json:"fullscreen"`
 	// DefaultKind is what the kiosk displays on a cold start, before any
 	// dashboard has set content and when no content was persisted by a

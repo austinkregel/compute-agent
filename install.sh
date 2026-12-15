@@ -143,14 +143,14 @@ create_config() {
     "allowedCwds": [],
     "maxConcurrent": 1,
     "defaultTimeoutSec": 30,
-    "requireToken": true,
+    "requireToken": false,
     "commandToken": "",
     "rateLimitMax": 0,
     "rateLimitWindowSec": 60
   },
   "transport": {
     "skipTlsVerify": false,
-    "path": "/socket.io"
+    "path": "/ws/agent"
   },
   "logging": {
     "file": "/opt/agent/agent.log",
