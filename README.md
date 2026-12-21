@@ -257,7 +257,9 @@ again. With alerts off, the error log line is the only report.
 
 A command whose first word is the absolute path of a binary carrying a valid
 detached `<path>.minisig` from a key in `admin.trustedSigners` runs regardless
-of the command allow list (see [`ADMIN_REQUIREMENTS.md`](ADMIN_REQUIREMENTS.md)). The
+of the command allow list (see [`ADMIN_REQUIREMENTS.md`](ADMIN_REQUIREMENTS.md)). Every
+entry must be a minisign public key (base64, optionally prefixed `minisign:`); an
+entry that isn't one stops the agent at start, naming its position. The
 list defaults to one key, the Crucible release key (`ReleaseKey` in
 [`pkg/config/release_keys.go`](pkg/config/release_keys.go)). Setting the list in
 the config file replaces the default: any keys of your own, or `[]` to trust no
@@ -561,7 +563,7 @@ Add the kiosk configuration to `agent-config.json`:
 | Field | Default | Description |
 | --- | --- | --- |
 | `enabled` | `false` | Enable kiosk mode |
-| `listenAddr` | `127.0.0.1:0` | Local HTTP/WS server address (ephemeral port by default) |
+| `listenAddr` | `127.0.0.1:0` | Local HTTP/WS server address (ephemeral port by default). Must not be empty: an empty address would listen on every interface, so write `0.0.0.0:<port>` if that is what you want |
 | `fullscreen` | `false` | Open window in fullscreen mode |
 | `defaultKind` | `page` | What to display on a cold start: `page`, `dashboard`, or `blank` |
 | `defaultLayout` | `system` | Page layout used when `defaultKind` is `page` |

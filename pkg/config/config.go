@@ -412,6 +412,22 @@ func (c *Config) validateValues() error {
 	if c.Admin.RateLimitMax > 0 && c.Admin.RateLimitWindowSec <= 0 {
 		return fmt.Errorf("admin.rateLimitWindowSec must be greater than 0 while admin.rateLimitMax is set, got %d", c.Admin.RateLimitWindowSec)
 	}
+	// net.Listen reads an empty address as every interface on a random port;
+	// whoever wants that writes it ("0.0.0.0:0"), so empty is never a guess.
+	if strings.TrimSpace(c.Kiosk.ListenAddr) == "" {
+		return errors.New(`kiosk.listenAddr must not be empty (an empty address listens on every interface; write "0.0.0.0:<port>" for that, or "127.0.0.1:0" for the local default)`)
+	}
+	// A signer the runner cannot read would be dropped at run time, leaving
+	// the host trusting fewer keys than its file lists.
+	for i, entry := range c.Admin.TrustedSigners {
+		if _, ok, err := ParseSigner(entry); err != nil || !ok {
+			reason := "it is empty"
+			if err != nil {
+				reason = err.Error()
+			}
+			return fmt.Errorf("admin.trustedSigners[%d] is not a minisign public key: %s", i, reason)
+		}
+	}
 	if c.OpenHardwareMonitorPort < 1 || c.OpenHardwareMonitorPort > 65535 {
 		return fmt.Errorf("openHardwareMonitorPort must be a port number (1-65535), got %d", c.OpenHardwareMonitorPort)
 	}
