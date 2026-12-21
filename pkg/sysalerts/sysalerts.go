@@ -28,7 +28,9 @@ type Alert struct {
 // opposed to one read from a system log.
 const SourceAgent = "agent"
 
-// CategoryConfig is the category of an alert about the agent's own config file.
+// CategoryConfig is the category of an alert about the agent's own
+// configuration: a config file it could not migrate, or a command allowlist
+// the control plane pushed that it could not apply.
 const CategoryConfig = "config"
 
 // AlertSnapshot contains recent alerts for transmission to the server.
@@ -43,7 +45,6 @@ type AlertSnapshot struct {
 // MonitorConfig configures the alert monitor behavior.
 type MonitorConfig struct {
 	Enabled       bool   // Whether monitoring is enabled
-	ScanInterval  int    // Scan interval in seconds; required (DefaultConfig: 300)
 	MaxAlerts     int    // Maximum alerts to keep; required (DefaultConfig: 50)
 	LookbackHours int    // How far back to scan on startup; required (DefaultConfig: 24)
 	MaxMessageLen int    // Maximum message length before truncation; at least 4 (DefaultConfig: 500)
@@ -87,7 +88,6 @@ func (noopLogger) Error(string, ...any) {}
 func DefaultConfig() MonitorConfig {
 	return MonitorConfig{
 		Enabled:       true,
-		ScanInterval:  300, // 5 minutes
 		MaxAlerts:     50,
 		LookbackHours: 24,
 		MaxMessageLen: 500,
@@ -110,7 +110,6 @@ func NewMonitor(cfg MonitorConfig, log Logger) (*Monitor, error) {
 		key   string
 		value int
 	}{
-		{"alerts.scanIntervalSec", cfg.ScanInterval},
 		{"alerts.maxAlerts", cfg.MaxAlerts},
 		{"alerts.lookbackHours", cfg.LookbackHours},
 	} {

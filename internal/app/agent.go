@@ -24,6 +24,7 @@ import (
 	"github.com/austinkregel/compute-agent/pkg/dirbrowse"
 	"github.com/austinkregel/compute-agent/pkg/fileops"
 	"github.com/austinkregel/compute-agent/pkg/logging"
+	"github.com/austinkregel/compute-agent/pkg/sysalerts"
 	"github.com/austinkregel/compute-agent/pkg/telemetry"
 	"github.com/austinkregel/compute-agent/pkg/telephony"
 	"github.com/austinkregel/compute-agent/pkg/terminal"
@@ -98,7 +99,17 @@ type Agent struct {
 	// exec_cancel can kill a running command (the IDE agent loop's Stop).
 	execMu      sync.Mutex
 	execCancels map[string]context.CancelFunc
+
+	// allowlistMu serializes control-plane allowlist pushes and guards
+	// allowlistAlertID, the alert raised for the last push not applied
+	// ("" when the last push was applied).
+	allowlistMu      sync.Mutex
+	allowlistAlertID string
 }
+
+// newKiosk is kiosk.New, held in a variable so that a test can stand in a
+// kiosk that cannot start.
+var newKiosk = kiosk.New
 
 // New assembles the agent subsystems from config. cfgPath is the path cfg was
 // loaded from.
@@ -226,7 +237,11 @@ func New(cfg *config.Config, cfgPath string, log *logging.Logger) (*Agent, error
 	agent.telemetry = pub
 	agent.admin = adminRunner
 
-	// Initialize kiosk subsystem if enabled
+	// Initialize kiosk subsystem if enabled. A kiosk that cannot start (this
+	// binary has none, or kiosk.New failed) leaves the agent running without
+	// it, and its capability carries the reason to the control plane, as
+	// direct mode's does.
+	var kioskStartErr error
 	if cfg.Kiosk.Enabled {
 		kioskCfg := kiosk.Config{
 			ListenAddr:    cfg.Kiosk.ListenAddr,
@@ -235,25 +250,27 @@ func New(cfg *config.Config, cfgPath string, log *logging.Logger) (*Agent, error
 			DefaultLayout: cfg.Kiosk.DefaultLayout,
 		}
 		// A setting the kiosk cannot use stops startup; kiosk.New's other
-		// errors (a missing GUI library) leave the kiosk off, as below.
+		// errors (no kiosk in this build, a missing GUI library) leave the
+		// kiosk off, as below.
 		if err := kioskCfg.Validate(); err != nil {
 			return nil, err
 		}
-		if !kiosk.IsAvailable() {
-			log.Warn("kiosk mode requested but not available in this binary",
-				"hint", "use the kiosk variant binary (-kiosk) or rebuild with CGO_ENABLED=1")
-		} else {
-			kioskMgr, err := kiosk.New(kioskCfg, log.With("component", "kiosk"), agent.handleKioskStatus, ".")
-			if err != nil {
-				log.Error("kiosk initialization failed", "error", err,
-					"hint", "check that required GUI libraries are installed")
-			} else {
-				agent.kiosk = kioskMgr
+		// kiosk.New returns kiosk.ErrWebViewUnavailable in a build without
+		// a kiosk.
+		kioskMgr, err := newKiosk(kioskCfg, log.With("component", "kiosk"), agent.handleKioskStatus, ".")
+		if err != nil {
+			kioskStartErr = fmt.Errorf("kiosk.enabled is on but the kiosk could not start: %w", err)
+			hint := "check that required GUI libraries are installed"
+			if errors.Is(err, kiosk.ErrWebViewUnavailable) {
+				hint = "use the kiosk variant binary (-kiosk) or rebuild with CGO_ENABLED=1"
 			}
+			log.Error("kiosk enabled but could not start; running without it", "error", err, "hint", hint)
+		} else {
+			agent.kiosk = kioskMgr
 		}
 	}
 
-	agent.caps.Register(kioskCap{mgr: agent.kiosk})
+	agent.caps.Register(kioskCap{enabled: cfg.Kiosk.Enabled, mgr: agent.kiosk, startErr: kioskStartErr})
 
 	// Wire telemetry stats to kiosk dashboard view
 	if agent.kiosk != nil {
@@ -936,17 +953,63 @@ func (a *Agent) handleExecCancel(msg transport.ExecCancelRequest) {
 //     drop local entries).
 //   - "cp-authoritative": the CP list *replaces* the local one, letting a
 //     locked-down fleet centrally tighten an over-permissive local config.
+//
+// A push that cannot be applied changes nothing: the allowlist in force stays
+// as it was, the reason is logged at error level and raised as a machine alert
+// (category config, source agent), which alerts.enabled and alerts.categories
+// govern like any alert. It stays until a later push is applied.
 func (a *Agent) handleExecAllowlist(msg transport.ExecAllowlist) {
+	a.allowlistMu.Lock()
+	defer a.allowlistMu.Unlock()
+
 	mode, effective, err := combineAllowlist(a.cfg.Admin.AllowlistMode, a.cfg.Admin.Allowed, msg.Commands)
 	if err != nil {
 		// New refused this mode; reaching here means the config changed
 		// under the agent. Apply nothing rather than guess a trust model.
-		a.log.Error("exec allowlist push not applied", "error", err)
+		a.rejectAllowlistPush(err.Error())
 		return
 	}
-	a.admin.SetAllowlist(effective)
+	if err := a.admin.SetAllowlist(effective); err != nil {
+		local := 0
+		if mode == config.AllowlistModeMerge {
+			local = len(a.cfg.Admin.Allowed)
+		}
+		a.rejectAllowlistPush(allowlistEntryProblem(err, local))
+		return
+	}
+	if a.allowlistAlertID != "" {
+		a.telemetry.ClearAlertCondition(a.allowlistAlertID)
+		a.allowlistAlertID = ""
+	}
 	a.log.Info("exec allowlist updated",
 		"mode", mode, "total", len(effective), "local", len(a.cfg.Admin.Allowed), "controlPlane", len(msg.Commands))
+}
+
+// rejectAllowlistPush reports a control-plane allowlist push that was not
+// applied: an error log line, and a machine alert in place of the one for any
+// earlier push. a.allowlistMu must be held.
+func (a *Agent) rejectAllowlistPush(problem string) {
+	a.log.Error("exec allowlist push not applied; the allowlist in force is unchanged", "error", problem)
+	if a.allowlistAlertID != "" {
+		a.telemetry.ClearAlertCondition(a.allowlistAlertID)
+	}
+	alert := a.telemetry.SetAlertCondition("error", sysalerts.CategoryConfig,
+		fmt.Sprintf("The command allowlist the control plane pushed was not applied: %s. The allowlist in force is unchanged.", problem))
+	a.allowlistAlertID = alert.ID
+}
+
+// allowlistEntryProblem names the entry Runner.SetAllowlist refused by where it
+// came from. The list it was given holds local entries (admin.allowedCommands)
+// first, then the control plane's.
+func allowlistEntryProblem(err error, local int) string {
+	var entryErr *admin.AllowlistEntryError
+	if !errors.As(err, &entryErr) {
+		return err.Error()
+	}
+	if entryErr.Index < local {
+		return fmt.Sprintf("admin.allowedCommands[%d] %q %s", entryErr.Index, entryErr.Entry, entryErr.Reason)
+	}
+	return fmt.Sprintf("its entry %d %q %s", entryErr.Index-local, entryErr.Entry, entryErr.Reason)
 }
 
 // combineAllowlist computes the effective allowlist from the configured trust

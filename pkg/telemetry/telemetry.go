@@ -113,7 +113,6 @@ func NewPublisher(cfg *config.Config, log *logging.Logger, emitter transport.Emi
 	// the system logs on Linux only.
 	alertsCfg := sysalerts.MonitorConfig{
 		Enabled:       cfg.Alerts.Enabled,
-		ScanInterval:  cfg.Alerts.ScanIntervalSec,
 		MaxAlerts:     cfg.Alerts.MaxAlerts,
 		LookbackHours: cfg.Alerts.LookbackHours,
 		// Not a config key: the length sysalerts cuts messages to.
@@ -139,6 +138,12 @@ func NewPublisher(cfg *config.Config, log *logging.Logger, emitter transport.Emi
 // and alerts.categories allow; see sysalerts.Monitor.SetCondition.
 func (p *Publisher) SetAlertCondition(severity, category, message string) sysalerts.Alert {
 	return p.alerts.SetCondition(severity, category, message)
+}
+
+// ClearAlertCondition withdraws an alert raised with SetAlertCondition, by
+// the ID it returned, once the condition no longer holds.
+func (p *Publisher) ClearAlertCondition(id string) {
+	p.alerts.ClearCondition(id)
 }
 
 // BatterySupported reports whether this platform has a battery telemetry

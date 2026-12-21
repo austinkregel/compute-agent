@@ -131,21 +131,13 @@ func readConfig(cfg *config.Config, log *logging.Logger) ([][]string, []minisign
 		return nil, nil, fmt.Errorf("shell.idleTimeoutSec must not be negative (0 keeps idle shells open), got %d", cfg.Shell.IdleTimeoutSec)
 	}
 
-	var allowed [][]string
-	for i, entry := range a.Allowed {
-		entry = strings.TrimSpace(entry)
-		if entry == "" {
-			// A blank entry names no command: it neither widens nor narrows.
-			continue
+	allowed, err := parseAllowlist(a.Allowed)
+	if err != nil {
+		var entryErr *AllowlistEntryError
+		if !errors.As(err, &entryErr) {
+			return nil, nil, err
 		}
-		toks, err := cmdline.Split(entry)
-		if err != nil {
-			return nil, nil, fmt.Errorf("admin.allowedCommands[%d] %q cannot be read as a command: %v", i, entry, err)
-		}
-		if len(toks) == 0 {
-			return nil, nil, fmt.Errorf("admin.allowedCommands[%d] %q names no command", i, entry)
-		}
-		allowed = append(allowed, toks)
+		return nil, nil, fmt.Errorf("admin.allowedCommands[%d] %q %s", entryErr.Index, entryErr.Entry, entryErr.Reason)
 	}
 
 	keys, err := parseTrustedSigners(a.TrustedSigners, log)
@@ -153,6 +145,44 @@ func readConfig(cfg *config.Config, log *logging.Logger) ([][]string, []minisign
 		return nil, nil, err
 	}
 	return allowed, keys, nil
+}
+
+// AllowlistEntryError is an allowlist entry that cannot be read as a command.
+type AllowlistEntryError struct {
+	// Index is the entry's position in the list given.
+	Index int
+	// Entry is the entry, surrounding space trimmed.
+	Entry string
+	// Reason says why it cannot be read.
+	Reason string
+}
+
+func (e *AllowlistEntryError) Error() string {
+	return fmt.Sprintf("allowlist entry %d %q %s", e.Index, e.Entry, e.Reason)
+}
+
+// parseAllowlist reads allowlist entries as argv, surrounding space trimmed.
+// A blank entry names no command, so it neither widens nor narrows the list
+// and is passed over. Any other entry that cannot be read as a command is an
+// *AllowlistEntryError: dropping it would leave the host permitting less than
+// the list says.
+func parseAllowlist(entries []string) ([][]string, error) {
+	var allowed [][]string
+	for i, entry := range entries {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		toks, err := cmdline.Split(entry)
+		if err != nil {
+			return nil, &AllowlistEntryError{Index: i, Entry: entry, Reason: "cannot be read as a command: " + err.Error()}
+		}
+		if len(toks) == 0 {
+			return nil, &AllowlistEntryError{Index: i, Entry: entry, Reason: "names no command"}
+		}
+		allowed = append(allowed, toks)
+	}
+	return allowed, nil
 }
 
 // NewRunner constructs an admin runner. It refuses a config CheckConfig
@@ -306,23 +336,19 @@ func (r *Runner) RunCommand(ctx context.Context, req CommandRequest) CommandResu
 
 // SetAllowlist replaces the command allowlist at runtime (the control plane
 // pushes the canonical list to agents). An empty list means "permit nothing"
-// (matches isAllowed). Thread-safe; governs both admin_run and Exec.
-func (r *Runner) SetAllowlist(entries []string) {
-	var next [][]string
-	for _, entry := range entries {
-		entry = strings.TrimSpace(entry)
-		if entry == "" {
-			continue
-		}
-		toks, err := cmdline.Split(entry)
-		if err != nil || len(toks) == 0 {
-			continue
-		}
-		next = append(next, toks)
+// (matches isAllowed). A blank entry is passed over. Any other entry that
+// cannot be read as a command rejects the whole list with an
+// *AllowlistEntryError naming its index and why, and the allowlist in force
+// stays exactly as it was. Thread-safe; governs both admin_run and Exec.
+func (r *Runner) SetAllowlist(entries []string) error {
+	next, err := parseAllowlist(entries)
+	if err != nil {
+		return err
 	}
 	r.allowedMu.Lock()
 	r.allowed = next
 	r.allowedMu.Unlock()
+	return nil
 }
 
 // Exec runs a generic IDE command: same guards as RunCommand (forbidden chars,

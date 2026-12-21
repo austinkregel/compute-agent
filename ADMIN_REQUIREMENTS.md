@@ -180,11 +180,11 @@ Privilege- and safety-relevant settings, with defaults:
 | `admin.enableShell` | `false` | Interactive PTY sessions |
 | `shell.login` | `true` | Login terminals, where `admin.enableShell` is on and the agent runs as root |
 | `admin.allowedCommands` | none | **Empty denies everything** |
-| `admin.allowlistMode` | `merge` | `merge` unions local and control-plane lists; `cp-authoritative` takes the pushed list verbatim |
+| `admin.allowlistMode` | `merge` | `merge` unions local and control-plane lists; `cp-authoritative` takes the pushed list verbatim. A pushed list with an entry the agent cannot read is not applied at all, and raises a `config` alert (see [the README](README.md#allowlist-pushed-by-the-control-plane)) |
 | `admin.allowedCwds` | none | **Empty rejects any request naming a cwd** |
 | `admin.maxConcurrent` | `1` | Concurrent commands and shells |
 | `admin.defaultTimeoutSec` | `30` | Per-command timeout |
-| `admin.requireToken` | `false` | Per-request token on `admin_run` only |
+| `admin.requireToken` | `false` | Per-request token on `admin_run` only. `true` with an empty `admin.commandToken` stops the agent at start |
 | `admin.rateLimitMax` | `0` | 0 disables rate limiting |
 | `admin.rateLimitWindowSec` | `60` | Window length; must be above 0 while `rateLimitMax` is set |
 | `admin.trustedSigners` | one built-in key | Signature-based allowlist bypass |

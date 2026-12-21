@@ -14,6 +14,7 @@ import (
 
 	"github.com/austinkregel/compute-agent/pkg/cmdline"
 	"github.com/austinkregel/compute-agent/pkg/fileops"
+	"github.com/austinkregel/compute-agent/pkg/sysalerts"
 	"github.com/austinkregel/compute-agent/pkg/terminal"
 )
 
@@ -165,8 +166,8 @@ type AlertsConfig struct {
 	MaxAlerts int `json:"maxAlerts"`
 	// LookbackHours is how far back to scan on startup. Default: 24.
 	LookbackHours int `json:"lookbackHours"`
-	// Categories filters to specific alert categories. Empty means all.
-	// Supported: kernel_panic, oom, memory, hardware, segfault, disk_io, driver, thermal, watchdog, network
+	// Categories filters to specific alert categories. Empty means all. Each
+	// entry must be one of sysalerts.AllCategories, in any case.
 	Categories []string `json:"categories"`
 }
 
@@ -413,6 +414,19 @@ func (c *Config) validateValues() error {
 	if c.Admin.RateLimitMax > 0 && c.Admin.RateLimitWindowSec <= 0 {
 		return fmt.Errorf("admin.rateLimitWindowSec must be greater than 0 while admin.rateLimitMax is set, got %d", c.Admin.RateLimitWindowSec)
 	}
+	// handleAdminRun refuses every admin_run when the token it requires is
+	// empty. It compares the token byte for byte, untrimmed, so only "" is
+	// empty: a token of spaces is one a request can carry.
+	if c.Admin.RequireToken && c.Admin.CommandToken == "" {
+		return errors.New("admin.requireToken is true but admin.commandToken is empty, so every admin_run would be refused as unauthorized; set admin.commandToken, or set admin.requireToken to false")
+	}
+	// An unknown name matches no alert, so the list would hide alerts its
+	// author meant to see. Compared as sysalerts matches the list.
+	for i, name := range c.Alerts.Categories {
+		if !sysalerts.KnownCategory(name) {
+			return fmt.Errorf("alerts.categories[%d]: %q is not one of %q (case does not matter; surrounding space does)", i, name, sysalerts.AllCategories())
+		}
+	}
 	// net.Listen reads an empty address as every interface on a random port;
 	// whoever wants that writes it ("0.0.0.0:0"), so empty is never a guess.
 	if strings.TrimSpace(c.Kiosk.ListenAddr) == "" {
@@ -632,13 +646,6 @@ func (c *Config) applyEnvOverrides() error {
 		}
 	}
 	return errors.Join(errs...)
-}
-
-func (c *Config) UpdateChecksEnabled() bool {
-	if c == nil || c.UpdateCheckEnabled == nil {
-		return true
-	}
-	return *c.UpdateCheckEnabled
 }
 
 // parseEnvBool reads the spellings docker/entrypoint.sh's to_bool accepts,

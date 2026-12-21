@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/austinkregel/compute-agent/pkg/sysalerts"
 )
 
 // identity is minimalConfig without its closing brace, for adding keys.
@@ -289,5 +291,105 @@ func TestLoadAndMigrate_KeepsExplicitEmptyValues(t *testing.T) {
 		if got, ok := lookup(memory, key); !ok || !reflect.DeepEqual(got, want) {
 			t.Errorf("in memory %s = %#v (present %v), want %s", key, got, ok, value)
 		}
+	}
+}
+
+// admin.requireToken with an empty admin.commandToken loaded, and then every
+// admin_run was refused as unauthorized. Now the config is refused, naming
+// both keys, and the file is left as it was.
+func TestLoad_RefusesRequireTokenWithoutAToken(t *testing.T) {
+	for name, admin := range map[string]string{
+		"token absent": `{"requireToken": true}`,
+		"token empty":  `{"requireToken": true, "commandToken": ""}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			clearConfigEnv(t)
+			path := writeConfigFile(t, identity+`, "admin": `+admin+`}`, 0o600)
+			before := mustRead(t, path)
+			_, m, err := LoadAndMigrate(path)
+			if err == nil || !strings.Contains(err.Error(), "admin.requireToken") || !strings.Contains(err.Error(), "admin.commandToken") {
+				t.Fatalf("err = %v, want one naming admin.requireToken and admin.commandToken", err)
+			}
+			if m.Rewritten || string(mustRead(t, path)) != string(before) {
+				t.Error("a refused config was rewritten")
+			}
+		})
+	}
+}
+
+// handleAdminRun compares the token byte for byte without trimming, so a token
+// of spaces is one a request can match: it is not empty. A token that is not
+// required may be empty.
+func TestLoad_AcceptsATokenWhereOneIsRequired(t *testing.T) {
+	for name, tc := range map[string]struct {
+		admin   string
+		require bool
+		token   string
+	}{
+		"required, set":        {`{"requireToken": true, "commandToken": "robin-token"}`, true, "robin-token"},
+		"required, spaces":     {`{"requireToken": true, "commandToken": "  "}`, true, "  "},
+		"not required, empty":  {`{"requireToken": false, "commandToken": ""}`, false, ""},
+		"not required, absent": {`{}`, false, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clearConfigEnv(t)
+			cfg, err := Load(writeConfigFile(t, identity+`, "admin": `+tc.admin+`}`, 0o600))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Admin.RequireToken != tc.require || cfg.Admin.CommandToken != tc.token {
+				t.Errorf("requireToken = %v, commandToken = %q; want %v, %q", cfg.Admin.RequireToken, cfg.Admin.CommandToken, tc.require, tc.token)
+			}
+		})
+	}
+}
+
+// An unknown alerts.categories name matched no alert, silently hiding alerts.
+// Now it is refused, naming its index and listing the names there are.
+func TestLoad_RefusesAnUnknownAlertCategory(t *testing.T) {
+	for name, tc := range map[string]struct {
+		categories string
+		key        string
+		value      string
+	}{
+		"misspelt":        {`["oom", "kernel-panic"]`, "alerts.categories[1]", `"kernel-panic"`},
+		"empty":           {`[""]`, "alerts.categories[0]", `""`},
+		"surrounding gap": {`["disk_io", "oom", " thermal"]`, "alerts.categories[2]", `" thermal"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clearConfigEnv(t)
+			path := writeConfigFile(t, identity+`, "alerts": {"categories": `+tc.categories+`}}`, 0o600)
+			before := mustRead(t, path)
+			_, m, err := LoadAndMigrate(path)
+			if err == nil || !strings.Contains(err.Error(), tc.key+": "+tc.value) {
+				t.Fatalf("err = %v, want one naming %s: %s", err, tc.key, tc.value)
+			}
+			for _, known := range sysalerts.AllCategories() {
+				if !strings.Contains(err.Error(), `"`+known+`"`) {
+					t.Errorf("err = %v, does not list %q", err, known)
+				}
+			}
+			if m.Rewritten || string(mustRead(t, path)) != string(before) {
+				t.Error("a refused config was rewritten")
+			}
+		})
+	}
+}
+
+// Every category sysalerts knows loads, in any case, as written.
+func TestLoad_AcceptsEveryAlertCategory(t *testing.T) {
+	all := sysalerts.AllCategories()
+	listed := append([]string{"OOM", "Config"}, all...)
+	raw, err := json.Marshal(listed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clearConfigEnv(t)
+	cfg, err := Load(writeConfigFile(t, identity+`, "alerts": {"categories": `+string(raw)+`}}`, 0o600))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cfg.Alerts.Categories, listed) {
+		t.Errorf("alerts.categories = %q, want %q", cfg.Alerts.Categories, listed)
 	}
 }

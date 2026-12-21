@@ -2,12 +2,17 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/austinkregel/compute-agent/internal/kiosk"
 	"github.com/austinkregel/compute-agent/pkg/capability"
+	"github.com/austinkregel/compute-agent/pkg/logging"
+	"github.com/austinkregel/compute-agent/pkg/telemetry"
+	"github.com/austinkregel/compute-agent/pkg/testutil"
 )
 
 func TestBatteryCap_Name(t *testing.T) {
@@ -46,6 +51,13 @@ func TestKioskCap_Probe(t *testing.T) {
 		info := kioskCap{mgr: nil}.Probe(context.Background())
 		if info.State == capability.StateEnabled {
 			t.Error("kiosk should never report enabled with no manager running")
+		}
+	})
+
+	t.Run("enabled but failed to start surfaces the start error", func(t *testing.T) {
+		info := kioskCap{enabled: true, startErr: errors.New("no display")}.Probe(context.Background())
+		if info.State != capability.StateUnavailable || info.Detail != "no display" {
+			t.Errorf("got %+v, want unavailable with detail %q", info, "no display")
 		}
 	})
 
@@ -120,5 +132,65 @@ func TestLoginCap_Probe(t *testing.T) {
 	info = loginCap{available: func() error { return nil }, passwordless: []string{"root"}}.Probe(context.Background())
 	if got, _ := info.Meta["passwordless"].([]string); len(got) != 1 || got[0] != "root" {
 		t.Errorf("got %+v", info)
+	}
+}
+
+// kiosk.enabled on a kiosk that cannot start was a log line only, and the
+// kiosk capability said "not compiled with kiosk support" or "kiosk mode not
+// active" whether or not the config asked for one. Now the reason it could not
+// start is the capability's detail, in the stats the control plane receives,
+// as direct mode's is: for a build without a kiosk, and for kiosk.New failing.
+func TestNew_KioskThatCannotStartIsReportedOnItsCapability(t *testing.T) {
+	for _, startErr := range []error{kiosk.ErrWebViewUnavailable, errors.New("gtk: cannot open display")} {
+		t.Run(startErr.Error(), func(t *testing.T) {
+			orig := newKiosk
+			t.Cleanup(func() { newKiosk = orig })
+			newKiosk = func(kiosk.Config, *logging.Logger, kiosk.StatusFunc, string) (kiosk.Manager, error) {
+				return nil, startErr
+			}
+			cfg := testutil.Config(t)
+			cfg.Kiosk.Enabled = true
+			log, _ := logging.New(logging.Options{Level: "error"})
+			agent := mustNewAgent(t, cfg, log)
+			rec := &recordingEmitter{}
+			pub, err := telemetry.NewPublisher(cfg, log, rec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pub.Capabilities = func() map[string]capability.Info { return agent.caps.Snapshot() }
+			pub.EmitNow()
+			raw, err := json.Marshal(rec.last())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stats struct {
+				Data struct {
+					Capabilities map[string]capability.Info `json:"capabilities"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(raw, &stats); err != nil {
+				t.Fatal(err)
+			}
+			got := stats.Data.Capabilities["kiosk"]
+			want := "kiosk.enabled is on but the kiosk could not start: " + startErr.Error()
+			if got.State != capability.StateUnavailable || got.Detail != want {
+				t.Fatalf("kiosk capability as sent = %+v, want unavailable with detail %q", got, want)
+			}
+			if agent.kiosk != nil {
+				t.Fatal("a kiosk manager was kept after it could not start")
+			}
+		})
+	}
+}
+
+// With kiosk.enabled off the capability says what this build can do, and
+// carries no start error.
+func TestNew_KioskOffReportsNoStartError(t *testing.T) {
+	cfg := testutil.Config(t)
+	log, _ := logging.New(logging.Options{Level: "error"})
+	agent := mustNewAgent(t, cfg, log)
+	got := agent.caps.Snapshot()["kiosk"]
+	if strings.Contains(got.Detail, "could not start") {
+		t.Fatalf("kiosk capability = %+v with kiosk.enabled off", got)
 	}
 }

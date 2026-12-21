@@ -161,7 +161,7 @@ The agent always connects to `transport.path` (default `/ws/agent`), replacing a
 | `logging` | `file`, `level` (`./agent.log`, `info`) |
 | `shell` | `command`, `args`, `idleTimeoutSec` (`/bin/bash -l`, or `cmd.exe /Q` on Windows; `60`), and `login`, `passwordless` for [login terminals](#login-terminals) (`true`, none) |
 | `dirBrowse` | Browse roots and SSH/SMB settings. Empty `allowedRoots` leaves listing unrestricted |
-| `alerts` | Machine alerts: kernel log events (scanned on Linux only) and the agent's own `config` alert. `enabled` (Linux only by default) and `categories` (empty means all) govern both |
+| `alerts` | Machine alerts: kernel log events (scanned on Linux only) and the agent's own `config` alerts. `enabled` (Linux only by default) and `categories` (empty means all) govern both. A category is one of `kernel_panic`, `oom`, `memory`, `hardware`, `segfault`, `disk_io`, `driver`, `thermal`, `watchdog`, `network`, `config` (`AllCategories` in `pkg/sysalerts/patterns.go`), in any case |
 | `connectivity` | DNS and TCP liveness probes |
 | `openHardwareMonitorPort` | Windows thermal source (`8085`) |
 | `kiosk` | See [Kiosk Mode](#kiosk-mode) |
@@ -180,6 +180,11 @@ example `0` for an interval, a count or a timeout (`statsIntervalSec`,
 `kiosk.defaultKind`, an `admin.allowedCommands` entry that cannot be read as a
 command (an unclosed quote, a trailing backslash, or nothing but quotes) or an
 `admin.trustedSigners` entry that is not a public key, each named by its index,
+an `alerts.categories` entry that is not a category the agent knows (named by
+its index, with the list of names; case does not matter, but surrounding space
+does, as when the list is matched against alerts), `admin.requireToken` `true`
+with an empty `admin.commandToken` (every `admin_run` would be refused; a token
+of spaces is a token, since requests are compared with it byte for byte),
 or `null` for anything but a list or a map (a `null` list
 or map reads as empty). The same applies to the environment overrides below.
 A blank `admin.allowedCommands` entry names no command and is passed over.
@@ -263,6 +268,23 @@ alert: it is reported only while `alerts.enabled` is on (the default on Linux
 only) and `alerts.categories` is empty or lists `config`. Then it is in every
 stats sample until the agent restarts, and the next start checks the file
 again. With alerts off, the error log line is the only report.
+
+### Allowlist pushed by the control plane
+
+The control plane pushes its command allowlist to the agent on connect and on
+every change; `admin.allowlistMode` decides how it combines with
+`admin.allowedCommands`. Its entries are read as the file's are: a blank entry
+is passed over, and any other entry that cannot be read as a command (an
+unclosed quote, a trailing backslash, or nothing but quotes) rejects the whole
+push. So does an `admin.allowlistMode` the agent does not know. A rejected push
+changes nothing: the allowlist in force stays as it was. The agent logs the
+reason at error level and raises a machine alert, severity `error`, category
+`config`, source `agent`, such as `The command allowlist the control plane
+pushed was not applied: its entry 3 "git \"log" cannot be read as a command:
+unclosed quote. The allowlist in force is unchanged.` Entries are counted from
+0 in the pushed list. The alert follows `alerts.enabled` and
+`alerts.categories` like any other, replaces the one for any earlier rejected
+push, and is withdrawn when a push is applied.
 
 ### Release signing key
 
@@ -540,7 +562,7 @@ When enabled, the agent opens a native WebView window that displays content cont
 
 ### Which Binary to Use
 
-- **Headless binary** (`compute-agent-linux-amd64`, etc.): Use for servers, VMs, containers, or any environment without a display. If kiosk is enabled in config, the agent will log a warning and continue running without kiosk functionality.
+- **Headless binary** (`compute-agent-linux-amd64`, etc.): Use for servers, VMs, containers, or any environment without a display. If kiosk is enabled in config, the agent runs without a kiosk, as it does when a kiosk binary's kiosk cannot start (a missing GUI library, no display); see below.
 
 - **Kiosk binary** (`compute-agent-linux-amd64-kiosk`, etc.): Use for machines with displays where you want kiosk functionality. Requires GUI runtime libraries on Linux.
 
@@ -578,6 +600,14 @@ Add the kiosk configuration to `agent-config.json`:
 | `fullscreen` | `false` | Open window in fullscreen mode |
 | `defaultKind` | `page` | What to display on a cold start: `page`, `dashboard`, or `blank` |
 | `defaultLayout` | `system` | Page layout used when `defaultKind` is `page` |
+
+A setting above the kiosk cannot use stops the agent at start. A kiosk that is
+enabled but cannot start, because this binary has no kiosk or because it failed
+to start, does not: the agent logs the reason at error level and runs without
+it, and its `kiosk` capability, in every stats sample, is `unavailable` with
+that reason as its `detail`, such as `kiosk.enabled is on but the kiosk could
+not start: kiosk mode requires CGO; rebuild with CGO_ENABLED=1`. The control
+plane keeps that `detail`; the dashboard does not show it yet.
 
 ### What the kiosk shows across restarts
 
