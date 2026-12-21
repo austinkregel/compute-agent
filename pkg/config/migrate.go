@@ -228,3 +228,45 @@ func joinPath(prefix, key string) string {
 	}
 	return prefix + "." + key
 }
+
+// rejectNulls refuses a null for any key whose field cannot hold one. JSON
+// null leaves such a field as it was, so the default would stand in for a
+// value the file seems to set. A null list or map is left alone: it reads as
+// empty, not as the default.
+func rejectNulls(raw []byte) error {
+	var file any
+	if err := json.Unmarshal(raw, &file); err != nil {
+		return fmt.Errorf("parse config: %w", err)
+	}
+	obj, ok := file.(map[string]any)
+	if !ok {
+		return nil
+	}
+	return rejectNullsIn(obj, reflect.TypeOf(Config{}), "")
+}
+
+func rejectNullsIn(obj map[string]any, t reflect.Type, prefix string) error {
+	keys := make([]string, 0, len(obj))
+	for key := range obj {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		childType, known := jsonChild(t, key)
+		if !known {
+			continue
+		}
+		path := joinPath(prefix, key)
+		switch v := obj[key].(type) {
+		case nil:
+			if k := childType.Kind(); k != reflect.Slice && k != reflect.Map {
+				return fmt.Errorf("%s is null; remove the key to use its default, or give it a value", path)
+			}
+		case map[string]any:
+			if err := rejectNullsIn(v, childType, path); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
