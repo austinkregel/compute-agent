@@ -56,17 +56,23 @@ func (thermalCap) Probe(ctx context.Context) capability.Info {
 
 // kioskCap wraps the existing compile-time (build-tag) kiosk availability
 // constant plus its runtime running-state, reusing the same tri-state that
-// emitVariantStatus already computes for the `variant_status` message: not
+// emitVariantStatus already computes for the `variant_status` message:
+// enabled by config but failed to start -> unavailable with the error; not
 // compiled in -> unavailable; compiled in but not running -> available;
 // actively running -> enabled.
 type kioskCap struct {
-	mgr kiosk.Manager // nil until agent.New starts the kiosk subsystem
+	enabled  bool          // kiosk.enabled
+	mgr      kiosk.Manager // nil until agent.New starts the kiosk subsystem
+	startErr error         // why agent.New could not start it, when enabled
 }
 
 func (kioskCap) Name() string  { return "kiosk" }
 func (kioskCap) Dynamic() bool { return true } // running state can change at runtime
 
 func (k kioskCap) Probe(ctx context.Context) capability.Info {
+	if k.enabled && k.startErr != nil {
+		return capability.Info{State: capability.StateUnavailable, Detail: k.startErr.Error()}
+	}
 	if !kiosk.IsAvailable() {
 		return capability.Info{State: capability.StateUnavailable, Detail: "not compiled with kiosk support"}
 	}

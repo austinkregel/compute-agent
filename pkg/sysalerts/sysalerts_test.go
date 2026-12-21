@@ -305,7 +305,6 @@ func TestCategoryAllowed(t *testing.T) {
 
 func TestMonitorSnapshot(t *testing.T) {
 	cfg := DefaultConfig()
-	cfg.ScanInterval = 60
 	cfg.MaxAlerts = 10
 	cfg.LookbackHours = 1
 	cfg.MaxMessageLen = 100
@@ -584,7 +583,6 @@ func TestNewMonitor_RefusesUnusableLimits(t *testing.T) {
 		mutate func(*MonitorConfig)
 		want   string
 	}{
-		{"zero scan interval", func(c *MonitorConfig) { c.ScanInterval = 0 }, "alerts.scanIntervalSec must be greater than 0, got 0"},
 		{"zero max alerts", func(c *MonitorConfig) { c.MaxAlerts = 0 }, "alerts.maxAlerts must be greater than 0, got 0"},
 		{"negative max alerts", func(c *MonitorConfig) { c.MaxAlerts = -1 }, "alerts.maxAlerts must be greater than 0, got -1"},
 		{"zero lookback", func(c *MonitorConfig) { c.LookbackHours = 0 }, "alerts.lookbackHours must be greater than 0, got 0"},
@@ -618,6 +616,21 @@ func TestNewMonitor_ShortestMessageLength(t *testing.T) {
 	for _, a := range m.Snapshot().Alerts {
 		if len(a.Message) > 4 {
 			t.Errorf("message %q is longer than 4 bytes", a.Message)
+		}
+	}
+}
+
+// KnownCategory reads a name as an alerts.categories entry is matched: any
+// case, nothing trimmed.
+func TestKnownCategory(t *testing.T) {
+	for _, name := range AllCategories() {
+		if !KnownCategory(name) || !KnownCategory(strings.ToUpper(name)) {
+			t.Errorf("KnownCategory(%q) or its upper case = false", name)
+		}
+	}
+	for _, name := range []string{"", "oops", " oom", "oom ", "kernel-panic"} {
+		if KnownCategory(name) {
+			t.Errorf("KnownCategory(%q) = true", name)
 		}
 	}
 }

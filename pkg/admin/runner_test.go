@@ -2,6 +2,8 @@ package admin
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -795,7 +797,9 @@ func TestExec_AllowlistAndCwd(t *testing.T) {
 	// Runs in the requested cwd. (Resolve symlinks: macOS /var → /private/var.)
 	dir := t.TempDir()
 	resolved, _ := filepath.EvalSymlinks(dir)
-	r.SetAllowlist([]string{"pwd"})
+	if err := r.SetAllowlist([]string{"pwd"}); err != nil {
+		t.Fatal(err)
+	}
 	pwd := r.Exec(context.Background(), "pwd", dir, time.Second)
 	if got := strings.TrimSpace(pwd.Stdout); pwd.Summary.Code != 0 || (got != dir && got != resolved) {
 		t.Fatalf("pwd in cwd: code=%d stdout=%q want %q", pwd.Summary.Code, got, dir)
@@ -818,7 +822,9 @@ func TestSetAllowlist_UpdatesPolicy(t *testing.T) {
 		t.Fatal("expected 'true' blocked before allowlist update")
 	}
 	// Push a new allowlist; now 'true' is allowed and 'echo' is not.
-	r.SetAllowlist([]string{"true"})
+	if err := r.SetAllowlist([]string{"true"}); err != nil {
+		t.Fatal(err)
+	}
 	if code := r.Exec(context.Background(), "true", "", time.Second).Summary.Code; code != 0 {
 		t.Fatalf("expected 'true' allowed after update, got %d", code)
 	}
@@ -826,10 +832,69 @@ func TestSetAllowlist_UpdatesPolicy(t *testing.T) {
 		t.Fatalf("expected 'echo' blocked after update, got %d", code)
 	}
 	// A control plane pushing an empty list permits nothing.
-	r.SetAllowlist(nil)
+	if err := r.SetAllowlist(nil); err != nil {
+		t.Fatal(err)
+	}
 	for _, cmd := range []string{"echo x", "true"} {
 		if code := r.Exec(context.Background(), cmd, "", time.Second).Summary.Code; code != 126 {
 			t.Fatalf("%q: code %d, want 126 after an empty allowlist push", cmd, code)
 		}
 	}
+}
+
+// An entry of a pushed allowlist that cannot be read as a command was dropped,
+// and the rest applied. Now the whole push is rejected with an error naming
+// the entry's index and why, and the allowlist in force stays as it was.
+func TestSetAllowlist_RejectsAPushWithAnUnreadableEntry(t *testing.T) {
+	log, _ := logging.New(logging.Options{Level: "error"})
+	cfg := testutil.Config(t)
+	cfg.Admin.Allowed = []string{"echo"}
+	r := mustRunner(t, cfg, log, ShellCallbacks{})
+	if err := r.SetAllowlist([]string{"true"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		push   []string
+		index  int
+		entry  string
+		reason string
+	}{
+		{[]string{"uptime", "", `echo "x`}, 2, `echo "x`, "cannot be read as a command: unclosed quote"},
+		{[]string{`uptime\`}, 0, `uptime\`, "cannot be read as a command: dangling escape"},
+		{[]string{"uptime", `  ""  `}, 1, `""`, "names no command"},
+	} {
+		err := r.SetAllowlist(tc.push)
+		var entryErr *AllowlistEntryError
+		if !errors.As(err, &entryErr) {
+			t.Fatalf("SetAllowlist(%q) error = %v, want an *AllowlistEntryError", tc.push, err)
+		}
+		if entryErr.Index != tc.index || entryErr.Entry != tc.entry || entryErr.Reason != tc.reason {
+			t.Errorf("SetAllowlist(%q) error = %+v, want index %d, entry %q, reason %q", tc.push, *entryErr, tc.index, tc.entry, tc.reason)
+		}
+		if want := fmt.Sprintf("allowlist entry %d %q %s", tc.index, tc.entry, tc.reason); err.Error() != want {
+			t.Errorf("error text = %q, want %q", err.Error(), want)
+		}
+		// Judged by the allowlist's verdict, not by running the command.
+		if !allowlistBlocks(r, "uptime") || allowlistBlocks(r, "true") {
+			t.Fatalf("after the rejected push %q the allowlist in force changed", tc.push)
+		}
+	}
+}
+
+// Blank entries in a push are passed over, as in the config file.
+func TestSetAllowlist_PassesOverBlankEntries(t *testing.T) {
+	log, _ := logging.New(logging.Options{Level: "error"})
+	r := mustRunner(t, testutil.Config(t), log, ShellCallbacks{})
+	if err := r.SetAllowlist([]string{"", "  ", "true"}); err != nil {
+		t.Fatalf("SetAllowlist with blank entries: %v", err)
+	}
+	if allowlistBlocks(r, "true") || !allowlistBlocks(r, "uptime") {
+		t.Fatal("the push's one command is not what the allowlist permits")
+	}
+}
+
+// allowlistBlocks reports whether r's allowlist refuses command.
+func allowlistBlocks(r *Runner, command string) bool {
+	res := r.Exec(context.Background(), command, "", time.Second)
+	return strings.Contains(res.Stderr, "command blocked by allowlist")
 }

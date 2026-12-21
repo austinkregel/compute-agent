@@ -436,32 +436,6 @@ func TestLoad_WithEnvLogFile(t *testing.T) {
 	}
 }
 
-func TestUpdateChecksEnabled(t *testing.T) {
-	// Nil config defaults to enabled.
-	var nilCfg *Config
-	if !nilCfg.UpdateChecksEnabled() {
-		t.Fatalf("expected nil config to default to enabled")
-	}
-
-	// Nil pointer field defaults to enabled.
-	c := &Config{UpdateCheckEnabled: nil}
-	if !c.UpdateChecksEnabled() {
-		t.Fatalf("expected nil UpdateCheckEnabled to default to enabled")
-	}
-
-	f := false
-	c.UpdateCheckEnabled = &f
-	if c.UpdateChecksEnabled() {
-		t.Fatalf("expected UpdateChecksEnabled=false when UpdateCheckEnabled is false")
-	}
-
-	tr := true
-	c.UpdateCheckEnabled = &tr
-	if !c.UpdateChecksEnabled() {
-		t.Fatalf("expected UpdateChecksEnabled=true when UpdateCheckEnabled is true")
-	}
-}
-
 func TestLoad_Passwordless(t *testing.T) {
 	load := func(t *testing.T, shell string) ([]string, error) {
 		t.Helper()

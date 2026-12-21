@@ -131,6 +131,13 @@ func categoryAllowed(category string, allowedCategories []string) bool {
 	return false
 }
 
+// KnownCategory reports whether name is one of AllCategories, compared the way
+// an alerts.categories entry is matched against an alert (categoryAllowed):
+// case does not matter, and surrounding space is not trimmed.
+func KnownCategory(name string) bool {
+	return categoryAllowed(name, AllCategories())
+}
+
 // AllCategories returns all supported alert category names: those the log
 // scanner classifies, plus CategoryConfig, which only the agent raises (see
 // Monitor.SetCondition). The dashboard mirrors this list.
