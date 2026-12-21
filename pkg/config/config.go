@@ -35,7 +35,6 @@ type Config struct {
 	Kiosk          KioskConfig        `json:"kiosk"`
 	Alerts         AlertsConfig       `json:"alerts"`
 	Variant        VariantConfig      `json:"variant"`
-	Docker         DockerConfig       `json:"docker"`
 	DirectMode     DirectModeConfig   `json:"directMode"`
 	Telephony      TelephonyConfig    `json:"telephony"`
 }
@@ -92,12 +91,6 @@ type DirectOIDCConfig struct {
 	MachineInfoProbe bool `json:"machineInfoProbe"`
 	// ProbeIntervalSec re-checks revocation while connected (default 60).
 	ProbeIntervalSec int `json:"probeIntervalSec"`
-}
-
-// DockerConfig controls Docker integration and Swarm management.
-type DockerConfig struct {
-	Enabled    bool   `json:"enabled"`
-	SocketPath string `json:"socketPath,omitempty"`
 }
 
 // TelephonyConfig configures the bridge to the Android companion app (see
@@ -411,9 +404,6 @@ func defaultConfig() Config {
 		Variant: VariantConfig{
 			Desired: VariantHeadless,
 		},
-		Docker: DockerConfig{
-			Enabled: true,
-		},
 		Telephony: TelephonyConfig{
 			CompanionAddr: "127.0.0.1:47800",
 		},
@@ -487,11 +477,6 @@ func (c *Config) applyEnvOverrides() {
 			c.Transport.SkipTLSVerify = b
 		}
 	}
-	if v := os.Getenv("AGENT_DOCKER_ENABLED"); v != "" {
-		if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
-			c.Docker.Enabled = b
-		}
-	}
 	if v := os.Getenv("AGENT_LOGIN_ENABLED"); v != "" {
 		if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
 			c.Shell.Login = b
@@ -502,9 +487,6 @@ func (c *Config) applyEnvOverrides() {
 		for i, account := range c.Shell.Passwordless {
 			c.Shell.Passwordless[i] = strings.TrimSpace(account)
 		}
-	}
-	if v := os.Getenv("AGENT_DOCKER_SOCKET"); v != "" {
-		c.Docker.SocketPath = strings.TrimSpace(v)
 	}
 }
 

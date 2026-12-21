@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -1116,15 +1118,6 @@ func TestDispatchSignedCommand_AllEvents(t *testing.T) {
 		"file_delete_request", "file_chmod_request",
 		"file_mkdir_request", "file_rename_request",
 		"kiosk_set", "kiosk_save_layout", "kiosk_get_layouts", "exec_cancel",
-		// Docker/Swarm. The control plane derives these names by stripping the
-		// "_request" suffix from the dashboard event, so the agent must
-		// dispatch on the bare name -- pinned here to stop the two planes
-		// drifting apart again.
-		"swarm_info", "swarm_init", "swarm_join", "swarm_leave",
-		"swarm_node_list", "swarm_service_list", "swarm_service_logs",
-		"swarm_network_list", "swarm_stack_list",
-		"container_inventory", "container_logs", "stack_status",
-		"compose_scan", "compose_parse",
 		"sms_send", "sms_thread_request", "sms_messages_request",
 	}
 
@@ -1193,34 +1186,6 @@ func TestDispatchSignedCommand_AllEvents(t *testing.T) {
 				handlers.KioskGetLayouts = func(KioskGetLayoutsRequest) { mu.Lock(); called = true; mu.Unlock() }
 			case "exec_cancel":
 				handlers.ExecCancel = func(ExecCancelRequest) { mu.Lock(); called = true; mu.Unlock() }
-			case "swarm_info":
-				handlers.SwarmInfo = func(SwarmInfoRequest) { mu.Lock(); called = true; mu.Unlock() }
-			case "swarm_init":
-				handlers.SwarmInit = func(SwarmInitRequest) { mu.Lock(); called = true; mu.Unlock() }
-			case "swarm_join":
-				handlers.SwarmJoin = func(SwarmJoinRequest) { mu.Lock(); called = true; mu.Unlock() }
-			case "swarm_leave":
-				handlers.SwarmLeave = func(SwarmLeaveRequest) { mu.Lock(); called = true; mu.Unlock() }
-			case "swarm_node_list":
-				handlers.SwarmNodeList = func(SwarmNodeListRequest) { mu.Lock(); called = true; mu.Unlock() }
-			case "swarm_service_list":
-				handlers.SwarmServiceList = func(SwarmServiceListRequest) { mu.Lock(); called = true; mu.Unlock() }
-			case "swarm_service_logs":
-				handlers.SwarmServiceLogs = func(SwarmServiceLogsRequest) { mu.Lock(); called = true; mu.Unlock() }
-			case "swarm_network_list":
-				handlers.SwarmNetworkList = func(SwarmNetworkListRequest) { mu.Lock(); called = true; mu.Unlock() }
-			case "swarm_stack_list":
-				handlers.SwarmStackList = func(SwarmStackListRequest) { mu.Lock(); called = true; mu.Unlock() }
-			case "container_inventory":
-				handlers.ContainerInventory = func(ContainerInventoryRequest) { mu.Lock(); called = true; mu.Unlock() }
-			case "container_logs":
-				handlers.ContainerLogs = func(ContainerLogsRequest) { mu.Lock(); called = true; mu.Unlock() }
-			case "stack_status":
-				handlers.StackStatus = func(StackStatusRequest) { mu.Lock(); called = true; mu.Unlock() }
-			case "compose_scan":
-				handlers.ComposeScan = func(ComposeScanRequest) { mu.Lock(); called = true; mu.Unlock() }
-			case "compose_parse":
-				handlers.ComposeParse = func(ComposeParseRequest) { mu.Lock(); called = true; mu.Unlock() }
 			case "sms_send":
 				handlers.SMSSend = func(SMSSendRequest) { mu.Lock(); called = true; mu.Unlock() }
 			case "sms_thread_request":
@@ -1470,5 +1435,151 @@ func TestActor_TamperingBreaksSignature(t *testing.T) {
 	tampered.Payload = json.RawMessage(`{"_actor":"bob","command":"id"}`)
 	if err := cmdsig.NewVerifier(key).Verify(&tampered); err == nil {
 		t.Error("a command with a rewritten actor verified; attribution is forgeable")
+	}
+}
+
+// formerDockerEvents are the server→agent events the agent dispatched while it
+// had Docker/Swarm features. They are gone; a validly signed one must get the
+// handling every unknown event gets (dispatchSignedCommand's default case):
+// logged, and nothing run or sent back.
+var formerDockerEvents = []string{
+	"swarm_info", "swarm_init", "swarm_join", "swarm_leave",
+	"swarm_node_list", "swarm_service_list", "swarm_service_logs",
+	"swarm_network_list", "swarm_stack_list",
+	"container_inventory", "container_logs", "stack_status",
+	"compose_scan", "compose_parse",
+}
+
+// recordAllHandlers sets every func field of Handlers to a recorder of its
+// field name, so a test can see whether any handler at all was reached.
+func recordAllHandlers(t *testing.T, onCall func(name string)) Handlers {
+	t.Helper()
+	var h Handlers
+	v := reflect.ValueOf(&h).Elem()
+	for i := 0; i < v.NumField(); i++ {
+		f := v.Field(i)
+		if f.Kind() != reflect.Func {
+			t.Fatalf("Handlers.%s is not a func", v.Type().Field(i).Name)
+		}
+		name := v.Type().Field(i).Name
+		f.Set(reflect.MakeFunc(f.Type(), func([]reflect.Value) []reflect.Value {
+			onCall(name)
+			return nil
+		}))
+	}
+	return h
+}
+
+func TestSignedFormerDockerEvents_AreNotActedOn(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "agent.log")
+	log, err := logging.New(logging.Options{File: logPath, Level: "warn"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(log.Sync)
+
+	var sentMu sync.Mutex
+	var sent []string // events the agent sent back to the server
+	srv := mockWSServer(t, func(conn *websocket.Conn) {
+		nonce, _ := cmdsig.GenerateSessionNonce()
+		signer := cmdsig.NewSigner(cmdsig.DeriveSessionKey("secret", nonce))
+		ackData, _ := json.Marshal(HelloAckPayload{SessionNonce: nonce})
+		sendJSON(conn, Message{Event: "hello_ack", Data: ackData})
+		for _, event := range formerDockerEvents {
+			envelope, err := signer.Sign(event, map[string]any{"clientId": "test", "_actor": "sub"})
+			if err != nil {
+				t.Errorf("sign %s: %v", event, err)
+				return
+			}
+			data, _ := json.Marshal(envelope)
+			sendJSON(conn, Message{Event: "signed_command", Data: data})
+		}
+		// A known command after them: once it is handled, every former event
+		// before it on the connection has been dispatched.
+		envelope, _ := signer.Sign("shell_list", map[string]any{"requestId": "sentinel"})
+		data, _ := json.Marshal(envelope)
+		sendJSON(conn, Message{Event: "signed_command", Data: data})
+		for {
+			_, raw, err := conn.Read(context.Background())
+			if err != nil {
+				return
+			}
+			var msg Message
+			if json.Unmarshal(raw, &msg) == nil {
+				sentMu.Lock()
+				sent = append(sent, msg.Event)
+				sentMu.Unlock()
+			}
+		}
+	})
+	defer srv.Close()
+
+	var calledMu sync.Mutex
+	var called []string
+	sentinel := make(chan struct{}, 1)
+	client := &Client{
+		cfg: Config{ServerURL: srv.URL, ClientID: "test", AuthToken: "secret", SocketPath: "/ws/agent"},
+		log: log,
+		handlers: recordAllHandlers(t, func(name string) {
+			calledMu.Lock()
+			called = append(called, name)
+			calledMu.Unlock()
+			if name == "ShellList" {
+				sentinel <- struct{}{}
+			}
+		}),
+		CapabilityGate: func(string) bool { return true },
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go func() { _ = client.connectOnce(ctx) }()
+
+	select {
+	case <-sentinel:
+	case <-ctx.Done():
+		t.Fatal("timeout waiting for the sentinel command")
+	}
+	// Give anything the agent might send in reply time to reach the server.
+	time.Sleep(100 * time.Millisecond)
+
+	calledMu.Lock()
+	gotCalled := append([]string(nil), called...)
+	calledMu.Unlock()
+	// Hello runs on hello_ack; ShellList is the sentinel. Nothing else may run.
+	for _, name := range gotCalled {
+		if name != "Hello" && name != "ShellList" {
+			t.Errorf("handler %s ran for a former Docker event", name)
+		}
+	}
+
+	sentMu.Lock()
+	gotSent := append([]string(nil), sent...)
+	sentMu.Unlock()
+	for _, event := range gotSent {
+		if event != "ping" {
+			t.Errorf("agent sent %q in reply; want nothing", event)
+		}
+	}
+
+	log.Sync()
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknown := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var entry struct {
+			Msg   string `json:"msg"`
+			Event string `json:"event"`
+		}
+		if json.Unmarshal([]byte(line), &entry) == nil && entry.Msg == "unknown signed command event" {
+			unknown[entry.Event] = true
+		}
+	}
+	for _, event := range formerDockerEvents {
+		if !unknown[event] {
+			t.Errorf("%s was not logged as an unknown signed command event", event)
+		}
 	}
 }

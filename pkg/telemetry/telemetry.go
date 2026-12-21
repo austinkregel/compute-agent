@@ -21,7 +21,6 @@ import (
 
 	"github.com/austinkregel/compute-agent/pkg/capability"
 	"github.com/austinkregel/compute-agent/pkg/config"
-	"github.com/austinkregel/compute-agent/pkg/docker"
 	"github.com/austinkregel/compute-agent/pkg/logging"
 	"github.com/austinkregel/compute-agent/pkg/sysalerts"
 	"github.com/austinkregel/compute-agent/pkg/transport"
@@ -41,12 +40,11 @@ var (
 
 // Publisher periodically gathers system metrics and ships them over the transport.
 type Publisher struct {
-	cfg          *config.Config
-	log          *logging.Logger
-	emitter      transport.Emitter
-	updates      *UpdateChecker
-	alerts       *sysalerts.Monitor
-	dockerClient *docker.Client
+	cfg     *config.Config
+	log     *logging.Logger
+	emitter transport.Emitter
+	updates *UpdateChecker
+	alerts  *sysalerts.Monitor
 
 	// OnSample is called with the raw JSON-encoded StatsSample after each collection.
 	// Used by the kiosk subsystem to display live stats on the dashboard view.
@@ -104,23 +102,6 @@ func NewPublisher(cfg *config.Config, log *logging.Logger, emitter transport.Emi
 		p.alerts.Scan()
 	}
 	return p
-}
-
-// SetDockerClient wires a Docker client for inclusion in telemetry.
-// Pass nil if Docker is disabled or unavailable.
-func (p *Publisher) SetDockerClient(c *docker.Client) {
-	if p == nil {
-		return
-	}
-	p.dockerClient = c
-}
-
-// DockerClient returns the Docker client (may be nil).
-func (p *Publisher) DockerClient() *docker.Client {
-	if p == nil {
-		return nil
-	}
-	return p.dockerClient
 }
 
 // BatterySupported reports whether this platform has a battery telemetry
@@ -446,16 +427,6 @@ func (p *Publisher) emitSample() {
 		}
 	}
 
-	// Docker/Swarm status
-	if p.dockerClient != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		ds := p.dockerClient.CollectStatus(ctx)
-		cancel()
-		if ds != nil {
-			sample.Docker = ds
-		}
-	}
-
 	// Direct-connection advertisement (only when direct mode is enabled and the
 	// hook is wired in agent.New). Surfaced to the IDE via the control plane's
 	// client_list so it can attempt a P2P connection.
@@ -638,7 +609,6 @@ type StatsSample struct {
 	ServiceHealth       *ServiceHealth             `json:"serviceHealth,omitempty"`
 	TimeSyncStatus      string                     `json:"timeSyncStatus,omitempty"`
 	Alerts              *sysalerts.AlertSnapshot   `json:"alerts,omitempty"`
-	Docker              *docker.DockerStatus       `json:"docker,omitempty"`
 	Direct              *DirectAdvert              `json:"direct,omitempty"`
 	Capabilities        map[string]capability.Info `json:"capabilities,omitempty"`
 	Timestamp           string                     `json:"ts"`

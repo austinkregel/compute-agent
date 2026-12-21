@@ -23,7 +23,6 @@ service. Prefer a dedicated account and grant only what a specific feature needs
 - **Host health probes.** `timedatectl show` and `systemctl list-units` are
   read-only D-Bus calls. Linux only.
 - **Shell sessions and command execution**, as the agent's own user.
-- **Crontab.** The agent edits its own user's crontab.
 - **Directory browsing**, local and over SSH/SMB, using the agent user's own
   SSH agent or private keys.
 - **SSH key sync.** Writes to the **agent process's own**
@@ -37,7 +36,6 @@ service. Prefer a dedicated account and grant only what a specific feature needs
 
 | Feature | Requirement | Why |
 |---|---|---|
-| Docker and Swarm | Read/write on the Docker socket — root or the `docker` group | Socket access is effectively root-equivalent on the host |
 | Kernel log alerts | root, `CAP_SYSLOG`, or the `systemd-journal`/`adm` group | `/dev/kmsg` is restricted when `kernel.dmesg_restrict=1`; the `journalctl -k` and `dmesg` fallbacks are restricted the same way |
 | Kiosk as a system service | root, or run as the desktop user | Display autodetection reads another user's `.Xauthority` and scans `/proc/<pid>/environ` for the D-Bus address |
 | Self-update, variant switch | Write access to the install directory and the binary | Writes `<exe>.new`, runs it with `--check-config` against the agent's config, and only if that passes renames it over the running binary |
@@ -61,7 +59,9 @@ direct-mode client — share the same guards, applied in order:
 1. **Rate limit.** A fixed window shared across command execution and shell
    starts. Disabled when `admin.rateLimitMax` is 0; rejects with exit code 429.
 2. **Shell metacharacters.** `;`, `|`, `&&`, `||`, backticks, `$`, and newlines
-   are rejected outright, including inside quotes.
+   are rejected outright, including inside quotes. There are no exceptions: the
+   `echo <base64> | base64 -d | crontab -` pipeline that earlier agents applied
+   natively is refused like any other.
 3. **Tokenization.** Quote- and escape-aware, with no variable expansion and no
    globbing.
 4. **Allowlist.** Prefix match on normalized tokens. **An empty allowlist denies
@@ -159,8 +159,8 @@ from the read-only native library directory because API 29+ forbids executing
 from an app's writable data directory. Its permissions are ordinary app
 permissions; no rooted device is involved.
 
-The container image runs as root deliberately — it reads host telemetry, executes
-allowlisted commands, and talks to the Docker daemon when the socket is mounted.
+The container image runs as root deliberately — it reads host telemetry and
+executes allowlisted commands.
 
 ## Config reference
 
@@ -184,7 +184,6 @@ Privilege- and safety-relevant settings, with defaults:
 | `dirBrowse.sshHostKeyPolicy` | `known_hosts` | Or `insecure_accept_any` |
 | `transport.skipTlsVerify` | `false` | Env `AGENT_SKIP_TLS_VERIFY` |
 | `transport.maxClockSkewSec` | `300` | Command freshness window |
-| `docker.enabled` | `true` | Env `AGENT_DOCKER_ENABLED` |
 | `directMode.enabled` | `false` | Inbound listener; refuses to start without cert, listen address, and roots |
 
 Note the asymmetry in the "empty means" column: the exec allowlist and
@@ -196,8 +195,8 @@ load as defaults, then the JSON file, then environment overrides:
 `CLIENT_ID`, `SERVER_URL`, `AUTH_TOKEN`, `STATS_INTERVAL_SEC`,
 `HEARTBEAT_INTERVAL_SEC`, `UPDATE_CHECK_ENABLED`,
 `UPDATE_CHECK_INTERVAL_HOURS`, `PONG_TIMEOUT_SEC`, `OHM_PORT`,
-`ADMIN_ALLOWED_COMMANDS`, `AGENT_SKIP_TLS_VERIFY`, `AGENT_DOCKER_ENABLED`,
-`AGENT_DOCKER_SOCKET`, and `LOG_FILE`.
+`ADMIN_ALLOWED_COMMANDS`, `AGENT_SKIP_TLS_VERIFY`, `AGENT_LOGIN_ENABLED`,
+`AGENT_LOGIN_PASSWORDLESS`, and `LOG_FILE`.
 
 The container entrypoint understands more names and renders them into the JSON
 before the agent starts; those are not read by the agent itself.

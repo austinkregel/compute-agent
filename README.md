@@ -9,7 +9,6 @@ The Go agent that runs on managed machines. It keeps an outbound WebSocket conne
 - Remote shell (PTY on Unix, pipes on Windows) and allow-listed command execution.
 - Login terminals on Linux and macOS that keep running when the agent, its supervisor, Docker or the control plane restarts (see [Login terminals](#login-terminals)).
 - Directory browsing (local, SSH, SMB), file transfer and management, and log tailing.
-- Docker and Swarm inventory, container logs, compose scanning, and Swarm init/join/leave.
 - GitHub SSH key sync into `authorized_keys`.
 - Optional kiosk display, direct mode (an inbound listener for a trusted IDE client), and SMS bridging on Android.
 - Self-update from GitHub releases.
@@ -69,7 +68,7 @@ Battery and thermal telemetry come from the companion app rather than sysfs.
 This is not a fallback: an app-uid process cannot open `/sys/class/power_supply`
 or `/sys/class/thermal` on a stock device at all, so the companion is the only
 path to that data — and it yields more than sysfs would, including charge
-cycle count. The Docker probe still finds no daemon and degrades gracefully.
+cycle count.
 
 ## Release Artifacts
 
@@ -133,7 +132,7 @@ The agent reads a JSON config file: `./agent-config.json` by default, or the pat
   "statsIntervalSec": 60,
   "admin": {
     "enableShell": true,
-    "allowedCommands": ["uptime", "echo", "crontab -l"],
+    "allowedCommands": ["uptime", "echo", "df -h"],
     "maxConcurrent": 2,
     "defaultTimeoutSec": 30
   },
@@ -162,7 +161,6 @@ The agent always connects to `transport.path` (default `/ws/agent`), replacing a
 | `logging` | `file`, `level` (`./agent.log`, `info`) |
 | `shell` | `command`, `args`, `idleTimeoutSec` (`/bin/bash -l`, or `cmd.exe /Q` on Windows; `60`), and `login`, `passwordless` for [login terminals](#login-terminals) (`true`, none) |
 | `dirBrowse` | Browse roots and SSH/SMB settings. Empty `allowedRoots` leaves listing unrestricted |
-| `docker` | `enabled`, `socketPath` (`true`) |
 | `alerts` | Kernel log alerts (enabled on Linux only) |
 | `connectivity` | DNS and TCP liveness probes |
 | `openHardwareMonitorPort` | Windows thermal source (`8085`) |
@@ -183,7 +181,6 @@ Environment overrides:
 | `AGENT_SKIP_TLS_VERIFY` | `true/false` to bypass TLS verification (dev only) |
 | `AGENT_LOGIN_ENABLED` | `true/false`, whether login terminals are offered (the container image sets `false`) |
 | `AGENT_LOGIN_PASSWORDLESS` | comma-separated accounts whose login terminals open without a password |
-| `AGENT_DOCKER_ENABLED`, `AGENT_DOCKER_SOCKET` | Docker integration |
 | `OHM_PORT` | override OpenHardwareMonitor HTTP port (Windows thermal) |
 | `LOG_FILE` | log file path; takes precedence over `logging.file` |
 | `CLIENT_CONFIG_PATH` | alternate config path (also `--config`) |

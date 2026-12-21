@@ -1,5 +1,5 @@
 // Package capability provides a centralized registry for agent host
-// capabilities (Docker, battery, kiosk, direct-mode, telephony, etc.),
+// capabilities (battery, thermal, kiosk, direct-mode, telephony, etc.),
 // replacing the ad hoc per-feature config-flag/build-tag gating that used to
 // be reinvented for each subsystem.
 package capability
@@ -36,11 +36,11 @@ type Info struct {
 	LastProbe string         `json:"lastProbe,omitempty"`
 }
 
-// Capability is implemented by each subsystem (docker, battery, kiosk, ...)
+// Capability is implemented by each subsystem (battery, kiosk, telephony, ...)
 // that wants to participate in centralized discovery.
 type Capability interface {
 	// Name is the stable identifier used in the wire format and the
-	// command-capability dispatch table (e.g. "docker", "telephony").
+	// command-capability dispatch table (e.g. "battery", "telephony").
 	Name() string
 	// Probe inspects current host/subsystem state and returns a snapshot. It
 	// must never panic and should degrade to StateUnavailable with a Detail
@@ -48,7 +48,7 @@ type Capability interface {
 	// "never crash on a missing feature" convention.
 	Probe(ctx context.Context) Info
 	// Dynamic reports whether this capability should be re-probed on every
-	// telemetry tick (true — e.g. docker daemon reachability, battery
+	// telemetry tick (true — e.g. whether Sunshine is running, battery
 	// presence) or probed once at startup only (false — e.g.
 	// compile-time/build-tag gated features that cannot change while the
 	// process is running).
