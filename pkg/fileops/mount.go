@@ -20,36 +20,26 @@ var mountInfoPath = func() string {
 	return ""
 }()
 
-// Rewrite puts data in place of the file at path. A symbolic link is followed to the file it
-// leads to. Normally that is Replace, which no reader or crash can catch halfway. A file that is
-// itself a mount point, such as a single file bind-mounted into a container, can't be renamed
-// over (the kernel answers EBUSY), so it is written in place instead: whoever reads it while it
-// is written, or after a crash in the middle, may find it cut short or mixed. On Linux the mount
-// table decides; if it can't be read, nothing is written. version is what Version gave for the
-// file when the caller read it; if the file is another one now, nothing is written and the
-// error is ErrStale.
-func Rewrite(path, version string, data []byte) (Saved, error) {
-	target, err := rewriteTarget(path)
+// stagingDir is where the new contents of the file at target are collected before they take
+// its place. That is beside the file, so that a rename puts them there in one go, which no reader
+// or crash can catch halfway. A file that is itself a mount point, such as a single file
+// bind-mounted into a container, can't be renamed over (the kernel answers EBUSY), and the
+// directory it sits in may not be writable; its new contents are collected in the temporary
+// directory and copied into it (see overwrite). On Linux the mount table decides; if it can't be
+// read, the error says so and nothing is written. target has no symbolic links in it.
+func stagingDir(target string) (dir string, mounted bool, err error) {
+	abs, err := filepath.Abs(target)
 	if err != nil {
-		return Saved{}, err
+		return "", false, err
 	}
-	mounted, err := isMountPoint(target)
+	mounted, err = isMountPoint(abs)
 	if err != nil {
-		return Saved{}, err
+		return "", false, err
 	}
 	if mounted {
-		return writeInPlace(target, version, data)
+		return os.TempDir(), true, nil
 	}
-	return Replace(target, version, data)
-}
-
-// rewriteTarget is the absolute path of the file that path leads to.
-func rewriteTarget(path string) (string, error) {
-	target, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Abs(target)
+	return filepath.Dir(target), false, nil
 }
 
 // isMountPoint tells whether target, an absolute path without symbolic links, is listed as a
@@ -139,43 +129,37 @@ func unescapeMountPath(s string) (string, error) {
 	return b.String(), nil
 }
 
-// writeInPlace overwrites the file at path with data, keeping the file itself (its inode, owner,
-// permissions and any other names it has): it writes from the start, cuts the file to the new
-// length and syncs it.
-func writeInPlace(path, version string, data []byte) (Saved, error) {
+// overwrite copies staged's contents into the file at path from its start, cuts the file to
+// that length and syncs it. The file stays the same file (its inode, owner, permissions and any
+// other names), which a mount point needs; but whoever reads it meanwhile, or after a crash in
+// the middle, may find it cut short or mixed.
+func overwrite(path string, staged *os.File) error {
+	if _, err := staged.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("read the new content: %w", err)
+	}
 	file, err := os.OpenFile(path, os.O_WRONLY, 0)
 	if err != nil {
-		return Saved{}, err
+		return err
 	}
 	defer file.Close()
-	info, err := file.Stat()
+	n, err := io.Copy(file, staged)
 	if err != nil {
-		return Saved{}, err
+		return fmt.Errorf("write in place (the file may now be cut short or mixed): %w", err)
 	}
-	if info.IsDir() {
-		return Saved{}, ErrIsDirectory
-	}
-	if !info.Mode().IsRegular() {
-		return Saved{}, ErrNotRegular
-	}
-	if Version(info) != version {
-		return Saved{}, ErrStale
-	}
-	if _, err := file.WriteAt(data, 0); err != nil {
-		return Saved{}, fmt.Errorf("write in place: %w", err)
-	}
-	if err := file.Truncate(int64(len(data))); err != nil {
-		return Saved{}, fmt.Errorf("truncate: %w", err)
+	if err := file.Truncate(n); err != nil {
+		return fmt.Errorf("cut the file to its new length (it may still hold old content at its end): %w", err)
 	}
 	if err := file.Sync(); err != nil {
-		return Saved{}, fmt.Errorf("sync: %w", err)
+		return fmt.Errorf("sync: %w", err)
 	}
-	if err := file.Close(); err != nil {
-		return Saved{}, fmt.Errorf("close: %w", err)
-	}
-	after, err := os.Stat(path)
+	return file.Close()
+}
+
+// describe says what the file at path is now.
+func describe(path string) (Saved, error) {
+	info, err := os.Stat(path)
 	if err != nil {
 		return Saved{}, err
 	}
-	return Saved{Path: path, Size: after.Size(), Version: Version(after)}, nil
+	return Saved{Path: path, Size: info.Size(), Version: Version(info)}, nil
 }

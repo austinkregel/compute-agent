@@ -230,6 +230,13 @@ restored. If the mount table cannot be read or parsed, the file is not written
 at all and the migration fails with that reason. Other systems always use the
 rename.
 
+The same rule covers every file the dashboard changes through the agent: an
+edit (a patch) or an upload that overwrites a file. The new content is built
+first, then renamed over the file, or, when the file is a mount point, copied
+into it in place. For a mount point the new content is built in the temporary
+directory (`$TMPDIR`) rather than beside the file, so a writable file
+bind-mounted into a read-only directory can still be changed.
+
 What gets written is the file over the defaults only, taken before environment
 overrides and the values the agent derives from them (such as `LOG_FILE`). A
 token supplied through `AUTH_TOKEN` is never written. A value the file sets is

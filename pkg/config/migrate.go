@@ -48,7 +48,7 @@ func (m Migration) Needed() bool {
 // ever reaches the file. The file is rewritten only once the config has loaded
 // and validated. The replacement is atomic and keeps the file's owner,
 // permissions and access control list, except for a file that is itself a
-// mount point, which is written in place (see fileops.Rewrite).
+// mount point, which is written in place (see fileops.Replace).
 //
 // A failed rewrite is not an error: the returned config is complete, and
 // Migration.Err says why the file could not be changed. The error return is
@@ -106,7 +106,7 @@ func rewrite(path, version string, data []byte) error {
 	if info.Mode().Perm()&0o200 == 0 {
 		return errors.New("the file is read-only")
 	}
-	_, err = fileops.Rewrite(path, version, data)
+	_, err = fileops.Replace(path, version, data)
 	return err
 }
 
