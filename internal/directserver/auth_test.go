@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -182,5 +183,15 @@ func TestNewVerifier_RequiresHTTPSAndAudience(t *testing.T) {
 	}
 	if _, err := NewVerifier("https://aut.hair", "", "openid", true); err == nil {
 		t.Fatal("empty audience must be rejected")
+	}
+}
+
+// An empty required scope was read as "openid"; now it is refused, naming the key.
+func TestNewVerifier_RequiresAScope(t *testing.T) {
+	for _, scope := range []string{"", "  "} {
+		v, err := NewVerifier("https://aut.hair", "rebase-ide", scope, true)
+		if err == nil || v != nil || !strings.Contains(err.Error(), "directMode.oidc.requiredScope") {
+			t.Fatalf("NewVerifier(scope %q) = %v, %v; want an error naming directMode.oidc.requiredScope", scope, v, err)
+		}
 	}
 }

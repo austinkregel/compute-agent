@@ -101,8 +101,8 @@ type Verifier struct {
 	keysAtMS int64
 }
 
-// NewVerifier requires an https issuer and a non-empty audience. It performs no
-// network I/O until the first verification.
+// NewVerifier requires an https issuer, a non-empty audience and a non-empty
+// required scope. It performs no network I/O until the first verification.
 func NewVerifier(issuer, audience, requiredScope string, probe bool) (*Verifier, error) {
 	issuer = strings.TrimRight(strings.TrimSpace(issuer), "/")
 	if !strings.HasPrefix(issuer, "https://") {
@@ -111,8 +111,8 @@ func NewVerifier(issuer, audience, requiredScope string, probe bool) (*Verifier,
 	if strings.TrimSpace(audience) == "" {
 		return nil, errors.New("oidc audience (rebase-ide client_id) is required")
 	}
-	if requiredScope == "" {
-		requiredScope = "openid"
+	if strings.TrimSpace(requiredScope) == "" {
+		return nil, errors.New("directMode.oidc.requiredScope must not be empty")
 	}
 	return &Verifier{
 		issuer:        issuer,

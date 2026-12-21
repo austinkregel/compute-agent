@@ -16,6 +16,21 @@ func TestDefaultConfig_PassesValidate(t *testing.T) {
 	}
 }
 
+// Defaults is what code that builds a config starts from, so it must be what a
+// file holding nothing but the identity loads as.
+func TestDefaults_AreWhatAnEmptyFileLoadsAs(t *testing.T) {
+	clearConfigEnv(t)
+	loaded, err := Load(writeConfigFile(t, minimalConfig, 0o600))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Defaults()
+	want.ClientID, want.ServerURL, want.AuthToken = loaded.ClientID, loaded.ServerURL, loaded.AuthToken
+	if !reflect.DeepEqual(*loaded, want) {
+		t.Fatalf("Defaults() differs from a loaded file of only the identity:\n got %+v\nwant %+v", want, *loaded)
+	}
+}
+
 func TestLoad_RateLimitWindow(t *testing.T) {
 	for name, tc := range map[string]struct {
 		admin   string
@@ -71,6 +86,8 @@ func TestLoad_RefusesValuesThatWouldBeReplacedByDefaults(t *testing.T) {
 		"kiosk.listenAddr":                 `"kiosk": {"listenAddr": ""}`,
 		"admin.trustedSigners[0]":          `"admin": {"trustedSigners": ["not-a-key"]}`,
 		"admin.trustedSigners[1]":          `"admin": {"trustedSigners": ["` + ReleaseKey + `", " "]}`,
+		"admin.allowedCommands[2]":         `"admin": {"allowedCommands": ["git status", "", "echo \"unterminated"]}`,
+		"admin.allowedCommands[1]":         `"admin": {"allowedCommands": ["uptime", "\"\""]}`,
 		"alerts.scanIntervalSec":           `"alerts": {"scanIntervalSec": 0}`,
 		"alerts.maxAlerts":                 `"alerts": {"maxAlerts": 0}`,
 		"alerts.lookbackHours":             `"alerts": {"lookbackHours": 0}`,

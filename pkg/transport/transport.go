@@ -41,7 +41,7 @@ type Config struct {
 	ClientID          string
 	AuthToken         string
 	Namespace         string // Deprecated: ignored for plain WebSocket; kept for backward compat.
-	SocketPath        string // WebSocket endpoint path (default: "/ws/agent").
+	SocketPath        string // WebSocket endpoint path (transport.path); required.
 	SkipTLSVerify     bool
 	ReconnectMin      time.Duration
 	ReconnectMax      time.Duration
@@ -49,7 +49,8 @@ type Config struct {
 	PongTimeout       time.Duration
 
 	// MaxClockSkew is the maximum allowed difference between server and agent
-	// clocks for signed command verification. Default: 5 minutes.
+	// clocks for signed command verification (transport.maxClockSkewSec).
+	// Required: New refuses 0 or less.
 	MaxClockSkew time.Duration
 }
 
@@ -616,7 +617,7 @@ var commandCapability = map[string]string{
 	"call_bridge_ice":      "telephony",
 }
 
-// New builds a transport client with default backoff settings.
+// New builds a transport client. Every duration in cfg is required.
 func New(cfg Config, log *logging.Logger, handlers Handlers) (*Client, error) {
 	if strings.TrimSpace(cfg.ServerURL) == "" {
 		return nil, errors.New("server URL is required")
@@ -627,20 +628,27 @@ func New(cfg Config, log *logging.Logger, handlers Handlers) (*Client, error) {
 	if strings.TrimSpace(cfg.AuthToken) == "" {
 		return nil, errors.New("auth token is required")
 	}
-	if cfg.SocketPath == "" {
-		cfg.SocketPath = "/ws/agent"
+	// Every setting is required: a value the client cannot use is refused,
+	// naming its config key, rather than replaced by a default.
+	if strings.TrimSpace(cfg.SocketPath) == "" {
+		return nil, errors.New("transport.path must not be empty")
 	}
-	if cfg.ReconnectMin == 0 {
-		cfg.ReconnectMin = time.Second
+	for _, f := range []struct {
+		key   string
+		value time.Duration
+	}{
+		{"heartbeatIntervalSec", cfg.HeartbeatInterval},
+		{"pongTimeoutSec", cfg.PongTimeout},
+		{"transport.maxClockSkewSec", cfg.MaxClockSkew},
+		{"transport ReconnectMin", cfg.ReconnectMin},
+		{"transport ReconnectMax", cfg.ReconnectMax},
+	} {
+		if f.value <= 0 {
+			return nil, fmt.Errorf("%s must be greater than 0, got %s", f.key, f.value)
+		}
 	}
-	if cfg.ReconnectMax == 0 {
-		cfg.ReconnectMax = 30 * time.Second
-	}
-	if cfg.HeartbeatInterval == 0 {
-		cfg.HeartbeatInterval = 20 * time.Second
-	}
-	if cfg.PongTimeout == 0 {
-		cfg.PongTimeout = 90 * time.Second
+	if cfg.ReconnectMin > cfg.ReconnectMax {
+		return nil, fmt.Errorf("transport ReconnectMin (%s) must not exceed ReconnectMax (%s)", cfg.ReconnectMin, cfg.ReconnectMax)
 	}
 
 	// Validate server URL
@@ -805,9 +813,7 @@ func (c *Client) dispatchMessage(msg Message) {
 		} else {
 			sessionKey := cmdsig.DeriveSessionKey(c.cfg.AuthToken, payload.SessionNonce)
 			verifier := cmdsig.NewVerifier(sessionKey)
-			if c.cfg.MaxClockSkew > 0 {
-				verifier.SetMaxClockSkew(c.cfg.MaxClockSkew)
-			}
+			verifier.SetMaxClockSkew(c.cfg.MaxClockSkew)
 			c.setVerifier(verifier)
 			c.log.Info("command signing initialized",
 				"noncePrefix", payload.SessionNonce[:8]+"...")
@@ -1395,13 +1401,7 @@ func (c *Client) dispatchSignedCommand(event string, payload json.RawMessage) {
 
 func (c *Client) proactivePingLoop(ctx context.Context, stop <-chan struct{}) {
 	interval := c.cfg.HeartbeatInterval
-	if interval <= 0 {
-		interval = 20 * time.Second
-	}
 	timeout := c.cfg.PongTimeout
-	if timeout <= 0 {
-		timeout = 90 * time.Second
-	}
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()

@@ -58,6 +58,9 @@ type manager struct {
 // Returns an error if WebView support is not available (CGO disabled).
 // dataDir is the directory where kiosk-layouts.json will be persisted.
 func New(cfg Config, log *logging.Logger, onStatus StatusFunc, dataDir string) (Manager, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
 	if !webviewAvailable {
 		return nil, ErrWebViewUnavailable
 	}
@@ -82,7 +85,10 @@ func New(cfg Config, log *logging.Logger, onStatus StatusFunc, dataDir string) (
 	if restored {
 		log.Info("restored kiosk content from previous run", "kind", content.Kind, "layout", content.Layout)
 	} else {
-		content = defaultContent(cfg, store)
+		var err error
+		if content, err = defaultContent(cfg, store); err != nil {
+			return nil, err
+		}
 		log.Info("no persisted kiosk content; using default", "kind", content.Kind, "layout", content.Layout)
 	}
 
@@ -98,24 +104,27 @@ func New(cfg Config, log *logging.Logger, onStatus StatusFunc, dataDir string) (
 }
 
 // defaultContent resolves what a kiosk shows on a cold start, when no content
-// was persisted by a previous run.
-func defaultContent(cfg Config, store *LayoutStore) Content {
+// was persisted by a previous run. A kind or layout name it cannot use is
+// refused (see Config.Validate), not read as a page or as the system layout.
+func defaultContent(cfg Config, store *LayoutStore) (Content, error) {
+	if err := cfg.Validate(); err != nil {
+		return Content{}, err
+	}
 	switch cfg.DefaultKind {
 	case "blank":
-		return Content{Kind: "blank"}
+		return Content{Kind: "blank"}, nil
 	case "dashboard":
-		return Content{Kind: "dashboard"}
+		return Content{Kind: "dashboard"}, nil
+	case "page":
+		layout, ok := store.Get(cfg.DefaultLayout)
+		if !ok {
+			return Content{Kind: "dashboard"}, nil
+		}
+		return Content{Kind: "page", Layout: cfg.DefaultLayout, Widgets: layout.Widgets, Units: layout.Units}, nil
+	default:
+		// Validate refused every other kind.
+		return Content{}, fmt.Errorf("kiosk.defaultKind: %q is not one of %q", cfg.DefaultKind, DefaultKinds)
 	}
-
-	name := cfg.DefaultLayout
-	if name == "" {
-		name = DefaultLayoutName
-	}
-	layout, ok := store.Get(name)
-	if !ok {
-		return Content{Kind: "dashboard"}
-	}
-	return Content{Kind: "page", Layout: name, Widgets: layout.Widgets, Units: layout.Units}
 }
 
 func (m *manager) Run(ctx context.Context) error {

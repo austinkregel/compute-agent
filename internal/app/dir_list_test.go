@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/austinkregel/compute-agent/pkg/config"
 	"github.com/austinkregel/compute-agent/pkg/logging"
+	"github.com/austinkregel/compute-agent/pkg/testutil"
 	"github.com/austinkregel/compute-agent/pkg/transport"
 )
 
@@ -21,14 +21,13 @@ func TestBuildDirListResponse_Local_SuccessAndCorrelation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "token",
-		Transport: config.TransportConfig{Path: "/socket.io"},
-	}
+	cfg := testutil.Config(t)
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://example.com"
+	cfg.AuthToken = "token"
+	cfg.Transport.Path = "/socket.io"
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, "", log)
+	agent := mustNewAgent(t, cfg, log)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -55,17 +54,14 @@ func TestBuildDirListResponse_Local_SuccessAndCorrelation(t *testing.T) {
 
 func TestBuildDirListResponse_Local_AllowlistBlocks(t *testing.T) {
 	tmp := t.TempDir()
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "token",
-		Transport: config.TransportConfig{Path: "/socket.io"},
-		DirBrowse: config.DirBrowseConfig{
-			AllowedRoots: []string{filepath.Join(tmp, "nope")},
-		},
-	}
+	cfg := testutil.Config(t)
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://example.com"
+	cfg.AuthToken = "token"
+	cfg.Transport.Path = "/socket.io"
+	cfg.DirBrowse.AllowedRoots = []string{filepath.Join(tmp, "nope")}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, "", log)
+	agent := mustNewAgent(t, cfg, log)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -80,14 +76,13 @@ func TestBuildDirListResponse_Local_AllowlistBlocks(t *testing.T) {
 }
 
 func TestBuildDirListResponse_Remote_RequiresHost(t *testing.T) {
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "token",
-		Transport: config.TransportConfig{Path: "/socket.io"},
-	}
+	cfg := testutil.Config(t)
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://example.com"
+	cfg.AuthToken = "token"
+	cfg.Transport.Path = "/socket.io"
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, "", log)
+	agent := mustNewAgent(t, cfg, log)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

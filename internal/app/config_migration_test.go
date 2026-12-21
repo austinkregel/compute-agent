@@ -141,7 +141,9 @@ func TestRaiseConfigMigrationAlert_InEveryStatsSample(t *testing.T) {
 	}
 	// Record what the agent's stats would carry.
 	rec := &recordingEmitter{}
-	agent.telemetry = telemetry.NewPublisher(cfg, log, rec)
+	if agent.telemetry, err = telemetry.NewPublisher(cfg, log, rec); err != nil {
+		t.Fatal(err)
+	}
 
 	agent.RaiseConfigMigrationAlert(m)
 
@@ -190,7 +192,9 @@ func TestRaiseConfigMigrationAlert_RespectsAlertsDisabled(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := &recordingEmitter{}
-	agent.telemetry = telemetry.NewPublisher(cfg, log, rec)
+	if agent.telemetry, err = telemetry.NewPublisher(cfg, log, rec); err != nil {
+		t.Fatal(err)
+	}
 	agent.RaiseConfigMigrationAlert(m)
 	agent.telemetry.EmitNow()
 	raw, _ := json.Marshal(rec.last())
@@ -211,7 +215,9 @@ func TestRaiseConfigMigrationAlert_NothingWhenRewritten(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := &recordingEmitter{}
-	agent.telemetry = telemetry.NewPublisher(cfg, log, rec)
+	if agent.telemetry, err = telemetry.NewPublisher(cfg, log, rec); err != nil {
+		t.Fatal(err)
+	}
 	agent.RaiseConfigMigrationAlert(m)
 	agent.telemetry.EmitNow()
 	var stats struct {

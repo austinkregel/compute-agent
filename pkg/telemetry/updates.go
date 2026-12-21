@@ -38,11 +38,13 @@ type UpdateChecker struct {
 	last UpdateInfo
 }
 
-func NewUpdateChecker(interval time.Duration) *UpdateChecker {
+// NewUpdateChecker builds a checker that runs every interval
+// (updateCheckIntervalHours). An interval of 0 or less is refused.
+func NewUpdateChecker(interval time.Duration) (*UpdateChecker, error) {
 	if interval <= 0 {
-		interval = 12 * time.Hour
+		return nil, fmt.Errorf("updateCheckIntervalHours must be greater than 0, got %s", interval)
 	}
-	return &UpdateChecker{interval: interval}
+	return &UpdateChecker{interval: interval}, nil
 }
 
 // Snapshot returns the last cached update info (may be zero-valued if never checked).

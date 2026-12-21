@@ -74,12 +74,32 @@ type Publisher struct {
 	lastAlertsScan time.Time
 }
 
-// NewPublisher creates a telemetry publisher.
-func NewPublisher(cfg *config.Config, log *logging.Logger, emitter transport.Emitter) *Publisher {
+// NewPublisher creates a telemetry publisher. cfg is required, and so is
+// every setting the publisher reads from it: a value it cannot use is refused,
+// naming its key, rather than replaced by a default.
+func NewPublisher(cfg *config.Config, log *logging.Logger, emitter transport.Emitter) (*Publisher, error) {
+	if cfg == nil {
+		return nil, errors.New("telemetry: config is required")
+	}
+	if cfg.StatsIntervalSec <= 0 {
+		return nil, fmt.Errorf("statsIntervalSec must be greater than 0, got %d", cfg.StatsIntervalSec)
+	}
+	if cfg.Alerts.ScanIntervalSec <= 0 {
+		return nil, fmt.Errorf("alerts.scanIntervalSec must be greater than 0, got %d", cfg.Alerts.ScanIntervalSec)
+	}
+	if cfg.OpenHardwareMonitorPort < 1 || cfg.OpenHardwareMonitorPort > 65535 {
+		return nil, fmt.Errorf("openHardwareMonitorPort must be a port number (1-65535), got %d", cfg.OpenHardwareMonitorPort)
+	}
+	if cfg.UpdateCheckEnabled == nil {
+		return nil, errors.New("updateCheckEnabled must be set")
+	}
 	p := &Publisher{cfg: cfg, log: log, emitter: emitter}
-	if cfg != nil && cfg.UpdateChecksEnabled() {
-		interval := time.Duration(cfg.UpdateCheckIntervalHours) * time.Hour
-		p.updates = NewUpdateChecker(interval)
+	if *cfg.UpdateCheckEnabled {
+		updates, err := NewUpdateChecker(time.Duration(cfg.UpdateCheckIntervalHours) * time.Hour)
+		if err != nil {
+			return nil, err
+		}
+		p.updates = updates
 	}
 	// Wire up battery debug logging if logger is available
 	if log != nil {
@@ -91,24 +111,27 @@ func NewPublisher(cfg *config.Config, log *logging.Logger, emitter transport.Emi
 	// itself (SetAlertCondition) at any time. alerts.enabled and
 	// alerts.categories decide what it reports, raised or scanned; it scans
 	// the system logs on Linux only.
-	var alertsCfg sysalerts.MonitorConfig
-	if cfg != nil {
-		alertsCfg = sysalerts.MonitorConfig{
-			Enabled:       cfg.Alerts.Enabled,
-			ScanInterval:  cfg.Alerts.ScanIntervalSec,
-			MaxAlerts:     cfg.Alerts.MaxAlerts,
-			LookbackHours: cfg.Alerts.LookbackHours,
-			Categories:    cfg.Alerts.Categories,
-		}
+	alertsCfg := sysalerts.MonitorConfig{
+		Enabled:       cfg.Alerts.Enabled,
+		ScanInterval:  cfg.Alerts.ScanIntervalSec,
+		MaxAlerts:     cfg.Alerts.MaxAlerts,
+		LookbackHours: cfg.Alerts.LookbackHours,
+		// Not a config key: the length sysalerts cuts messages to.
+		MaxMessageLen: sysalerts.DefaultConfig().MaxMessageLen,
+		Categories:    cfg.Alerts.Categories,
 	}
 	var alertsLog sysalerts.Logger
 	if log != nil {
 		alertsLog = log
 	}
-	p.alerts = sysalerts.NewMonitor(alertsCfg, alertsLog)
+	alerts, err := sysalerts.NewMonitor(alertsCfg, alertsLog)
+	if err != nil {
+		return nil, err
+	}
+	p.alerts = alerts
 	// Initial scan (a no-op when scanning is disabled).
 	p.alerts.Scan()
-	return p
+	return p, nil
 }
 
 // SetAlertCondition raises an alert about a condition the agent found in
@@ -153,16 +176,13 @@ func CollectThermalSample() ([]ThermalSensor, error) {
 // Run blocks, emitting stats until context cancellation.
 func (p *Publisher) Run(ctx context.Context) error {
 	intervalSec := p.cfg.StatsIntervalSec
-	if intervalSec <= 0 {
-		intervalSec = 60
-	}
 	interval := time.Duration(intervalSec) * time.Second
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	p.log.Info("telemetry loop starting", "intervalSec", intervalSec)
 
-	// Update checks run on their own cadence (default 12h) and are cached into stats samples.
+	// Update checks run on their own cadence (updateCheckIntervalHours) and are cached into stats samples.
 	if p.updates != nil {
 		go func() {
 			if err := p.updates.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
@@ -558,17 +578,14 @@ func (p *Publisher) getServiceHealthCached() *ServiceHealth {
 }
 
 // getAlertsCached returns the alert snapshot, rescanning the system logs
-// periodically based on config.
+// every alerts.scanIntervalSec.
 func (p *Publisher) getAlertsCached() *sysalerts.AlertSnapshot {
 	if p.alerts == nil {
 		return nil
 	}
 
-	// Default scan interval is 5 minutes; use config if available
-	scanInterval := 5 * time.Minute
-	if p.cfg != nil && p.cfg.Alerts.ScanIntervalSec > 0 {
-		scanInterval = time.Duration(p.cfg.Alerts.ScanIntervalSec) * time.Second
-	}
+	// alerts.scanIntervalSec; NewPublisher refused a value of 0 or less.
+	scanInterval := time.Duration(p.cfg.Alerts.ScanIntervalSec) * time.Second
 
 	p.alertsMu.Lock()
 	defer p.alertsMu.Unlock()

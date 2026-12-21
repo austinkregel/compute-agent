@@ -2,6 +2,7 @@ package logging
 
 import (
 	"bytes"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -79,36 +80,50 @@ func TestNew_InvalidFile(t *testing.T) {
 
 func TestParseLevel(t *testing.T) {
 	tests := []struct {
-		name     string
 		input    string
-		expected string
+		expected slog.Level
 	}{
-		{"debug", "debug", "debug"},
-		{"DEBUG", "DEBUG", "debug"},
-		{"Debug", "Debug", "debug"},
-		{"info", "info", "info"},
-		{"INFO", "INFO", "info"},
-		{"warn", "warn", "warn"},
-		{"warning", "warning", "warn"},
-		{"WARNING", "WARNING", "warn"},
-		{"error", "error", "error"},
-		{"ERROR", "ERROR", "error"},
-		{"invalid", "invalid", "info"},
-		{"empty", "", "info"},
-		{"whitespace", "   ", "info"},
+		{"debug", slog.LevelDebug},
+		{"DEBUG", slog.LevelDebug},
+		{"Debug", slog.LevelDebug},
+		{"info", slog.LevelInfo},
+		{"INFO", slog.LevelInfo},
+		{" info ", slog.LevelInfo},
+		{"warn", slog.LevelWarn},
+		{"warning", slog.LevelWarn},
+		{"WARNING", slog.LevelWarn},
+		{"error", slog.LevelError},
+		{"ERROR", slog.LevelError},
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			log, _ := New(Options{
-				File:  "",
-				Level: tt.input,
-			})
-			if log == nil {
-				t.Fatal("New() returned nil")
+		t.Run(tt.input, func(t *testing.T) {
+			got, err := parseLevel(tt.input)
+			if err != nil {
+				t.Fatalf("parseLevel(%q) error = %v", tt.input, err)
 			}
-			// We can't directly check the level, but we can verify it doesn't panic
-			log.Info("test")
+			if got != tt.expected {
+				t.Fatalf("parseLevel(%q) = %v, want %v", tt.input, got, tt.expected)
+			}
+			if _, err := New(Options{Level: tt.input}); err != nil {
+				t.Fatalf("New() error = %v", err)
+			}
+		})
+	}
+}
+
+// A level the logger cannot read is refused, naming the setting; it was read
+// as info before.
+func TestNew_RefusesAnUnknownLevel(t *testing.T) {
+	for _, level := range []string{"invalid", "verbose", "", "   "} {
+		t.Run(level, func(t *testing.T) {
+			log, err := New(Options{Level: level})
+			if err == nil || !strings.Contains(err.Error(), "logging.level") {
+				t.Fatalf("New(level %q) error = %v, want one naming logging.level", level, err)
+			}
+			if log != nil {
+				t.Fatal("New() returned a logger along with the error")
+			}
 		})
 	}
 }

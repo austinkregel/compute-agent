@@ -125,10 +125,19 @@ func New(cfg *config.Config, cfgPath string, log *logging.Logger) (*Agent, error
 		log.Debug("unable to resolve executable for cleanup", "error", err)
 	}
 
-	adminRunner := admin.NewRunner(cfg, log.With("component", "admin"), admin.ShellCallbacks{
+	// Refuse a trust model handleExecAllowlist could not apply now, at
+	// startup, rather than at the first push from the control plane.
+	if _, _, err := combineAllowlist(cfg.Admin.AllowlistMode, nil, nil); err != nil {
+		return nil, err
+	}
+
+	adminRunner, err := admin.NewRunner(cfg, log.With("component", "admin"), admin.ShellCallbacks{
 		OnOutput: agent.emitShellOutput,
 		OnClosed: agent.emitShellClosed,
 	})
+	if err != nil {
+		return nil, fmt.Errorf("admin: %w", err)
+	}
 
 	agent.terminals = terminal.NewManager(cfg.Admin.EnableShell && cfg.Shell.Login, cfg.Shell.Passwordless, terminal.Callbacks{
 		Attached: agent.emitTerminalAttached,
@@ -177,25 +186,16 @@ func New(cfg *config.Config, cfgPath string, log *logging.Logger) (*Agent, error
 		SMSMessagesRequest: agent.handleSMSMessagesRequest,
 	}
 
-	t, err := transport.New(transport.Config{
-		ServerURL:         cfg.ServerURL,
-		ClientID:          cfg.ClientID,
-		AuthToken:         cfg.AuthToken,
-		Namespace:         "/agents",
-		SocketPath:        cfg.Transport.Path,
-		SkipTLSVerify:     cfg.Transport.SkipTLSVerify,
-		ReconnectMin:      time.Second,
-		ReconnectMax:      30 * time.Second,
-		HeartbeatInterval: time.Duration(cfg.HeartbeatIntervalSec) * time.Second,
-		PongTimeout:       time.Duration(cfg.PongTimeoutSec) * time.Second,
-		MaxClockSkew:      time.Duration(cfg.Transport.MaxClockSkewSec) * time.Second,
-	}, log.With("component", "transport"), handlers)
+	t, err := transport.New(transportConfig(cfg), log.With("component", "transport"), handlers)
 	if err != nil {
 		return nil, fmt.Errorf("transport: %w", err)
 	}
 	t.CapabilityGate = agent.caps.Has
 
-	pub := telemetry.NewPublisher(cfg, log.With("component", "telemetry"), t)
+	pub, err := telemetry.NewPublisher(cfg, log.With("component", "telemetry"), t)
+	if err != nil {
+		return nil, fmt.Errorf("telemetry: %w", err)
+	}
 
 	agent.caps.Register(batteryCap{})
 	agent.caps.Register(thermalCap{})
@@ -228,16 +228,22 @@ func New(cfg *config.Config, cfgPath string, log *logging.Logger) (*Agent, error
 
 	// Initialize kiosk subsystem if enabled
 	if cfg.Kiosk.Enabled {
+		kioskCfg := kiosk.Config{
+			ListenAddr:    cfg.Kiosk.ListenAddr,
+			Fullscreen:    cfg.Kiosk.Fullscreen,
+			DefaultKind:   cfg.Kiosk.DefaultKind,
+			DefaultLayout: cfg.Kiosk.DefaultLayout,
+		}
+		// A setting the kiosk cannot use stops startup; kiosk.New's other
+		// errors (a missing GUI library) leave the kiosk off, as below.
+		if err := kioskCfg.Validate(); err != nil {
+			return nil, err
+		}
 		if !kiosk.IsAvailable() {
 			log.Warn("kiosk mode requested but not available in this binary",
 				"hint", "use the kiosk variant binary (-kiosk) or rebuild with CGO_ENABLED=1")
 		} else {
-			kioskMgr, err := kiosk.New(kiosk.Config{
-				ListenAddr:    cfg.Kiosk.ListenAddr,
-				Fullscreen:    cfg.Kiosk.Fullscreen,
-				DefaultKind:   cfg.Kiosk.DefaultKind,
-				DefaultLayout: cfg.Kiosk.DefaultLayout,
-			}, log.With("component", "kiosk"), agent.handleKioskStatus, ".")
+			kioskMgr, err := kiosk.New(kioskCfg, log.With("component", "kiosk"), agent.handleKioskStatus, ".")
 			if err != nil {
 				log.Error("kiosk initialization failed", "error", err,
 					"hint", "check that required GUI libraries are installed")
@@ -298,6 +304,24 @@ func New(cfg *config.Config, cfgPath string, log *logging.Logger) (*Agent, error
 	}
 
 	return agent, nil
+}
+
+// transportConfig is the transport client's config, from the agent's. The
+// reconnect backoff is the agent's own, not a config setting.
+func transportConfig(cfg *config.Config) transport.Config {
+	return transport.Config{
+		ServerURL:         cfg.ServerURL,
+		ClientID:          cfg.ClientID,
+		AuthToken:         cfg.AuthToken,
+		Namespace:         "/agents",
+		SocketPath:        cfg.Transport.Path,
+		SkipTLSVerify:     cfg.Transport.SkipTLSVerify,
+		ReconnectMin:      time.Second,
+		ReconnectMax:      30 * time.Second,
+		HeartbeatInterval: time.Duration(cfg.HeartbeatIntervalSec) * time.Second,
+		PongTimeout:       time.Duration(cfg.PongTimeoutSec) * time.Second,
+		MaxClockSkew:      time.Duration(cfg.Transport.MaxClockSkewSec) * time.Second,
+	}
 }
 
 // Run launches the long-lived agent event loop.
@@ -906,29 +930,42 @@ func (a *Agent) handleExecCancel(msg transport.ExecCancelRequest) {
 
 // handleExecAllowlist applies a command allowlist pushed by the control plane.
 // The combination is governed by admin.allowlistMode:
-//   - "merge" (default): the CP list *extends* the agent's local
-//     admin.allowedCommands — the operator's local allowlist is always honored
-//     and the CP can only add (it can't silently drop local entries).
+//   - "merge", or empty (the documented spelling of merge): the CP list
+//     *extends* the agent's local admin.allowedCommands — the operator's local
+//     allowlist is always honored and the CP can only add (it can't silently
+//     drop local entries).
 //   - "cp-authoritative": the CP list *replaces* the local one, letting a
 //     locked-down fleet centrally tighten an over-permissive local config.
 func (a *Agent) handleExecAllowlist(msg transport.ExecAllowlist) {
-	mode, effective := combineAllowlist(a.cfg.Admin.AllowlistMode, a.cfg.Admin.Allowed, msg.Commands)
+	mode, effective, err := combineAllowlist(a.cfg.Admin.AllowlistMode, a.cfg.Admin.Allowed, msg.Commands)
+	if err != nil {
+		// New refused this mode; reaching here means the config changed
+		// under the agent. Apply nothing rather than guess a trust model.
+		a.log.Error("exec allowlist push not applied", "error", err)
+		return
+	}
 	a.admin.SetAllowlist(effective)
 	a.log.Info("exec allowlist updated",
 		"mode", mode, "total", len(effective), "local", len(a.cfg.Admin.Allowed), "controlPlane", len(msg.Commands))
 }
 
 // combineAllowlist computes the effective allowlist from the configured trust
-// model. cp-authoritative uses the control-plane list verbatim; anything else
-// (including empty) merges local + CP. Returns the resolved mode for logging.
-func combineAllowlist(mode string, local, cp []string) (string, []string) {
-	if mode == config.AllowlistModeCPAuthoritative {
-		return config.AllowlistModeCPAuthoritative, cp
+// model: cp-authoritative uses the control-plane list verbatim; merge, or
+// empty (documented as merge), appends the CP list to the local one. Any other
+// mode is an error naming admin.allowlistMode. Returns the resolved mode for
+// logging.
+func combineAllowlist(mode string, local, cp []string) (string, []string, error) {
+	switch mode {
+	case config.AllowlistModeCPAuthoritative:
+		return config.AllowlistModeCPAuthoritative, cp, nil
+	case "", config.AllowlistModeMerge:
+		merged := make([]string, 0, len(local)+len(cp))
+		merged = append(merged, local...)
+		merged = append(merged, cp...)
+		return config.AllowlistModeMerge, merged, nil
+	default:
+		return "", nil, fmt.Errorf("admin.allowlistMode: %q is not one of %q", mode, []string{"", config.AllowlistModeMerge, config.AllowlistModeCPAuthoritative})
 	}
-	merged := make([]string, 0, len(local)+len(cp))
-	merged = append(merged, local...)
-	merged = append(merged, cp...)
-	return config.AllowlistModeMerge, merged
 }
 
 // --- File operation handlers ---

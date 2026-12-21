@@ -19,6 +19,7 @@ import (
 	"aead.dev/minisign"
 	"github.com/creack/pty"
 
+	"github.com/austinkregel/compute-agent/pkg/cmdline"
 	"github.com/austinkregel/compute-agent/pkg/config"
 	"github.com/austinkregel/compute-agent/pkg/logging"
 )
@@ -98,8 +99,65 @@ type shellSession struct {
 	closeReason   string
 }
 
-// NewRunner constructs an admin runner.
-func NewRunner(cfg *config.Config, log *logging.Logger, callbacks ShellCallbacks) *Runner {
+// CheckConfig refuses an admin config the runner cannot use as written: a
+// value it would otherwise replace by a default, or an allowlist entry or
+// trusted signer it would otherwise drop, so that the host would permit or
+// trust less than its config lists. Errors name the config key.
+func CheckConfig(cfg *config.Config) error {
+	_, _, err := readConfig(cfg, nil)
+	return err
+}
+
+// readConfig checks cfg and reads the allowlist and trusted signers from it.
+// log, when not nil, is told about listed signers that are revoked.
+func readConfig(cfg *config.Config, log *logging.Logger) ([][]string, []minisign.PublicKey, error) {
+	if cfg == nil {
+		return nil, nil, errors.New("admin: config is required")
+	}
+	a := cfg.Admin
+	if a.MaxConcurrent <= 0 {
+		return nil, nil, fmt.Errorf("admin.maxConcurrent must be greater than 0, got %d", a.MaxConcurrent)
+	}
+	if a.DefaultTimeoutSec <= 0 {
+		return nil, nil, fmt.Errorf("admin.defaultTimeoutSec must be greater than 0, got %d", a.DefaultTimeoutSec)
+	}
+	if a.RateLimitMax < 0 {
+		return nil, nil, fmt.Errorf("admin.rateLimitMax must not be negative (0 turns rate limiting off), got %d", a.RateLimitMax)
+	}
+	if a.RateLimitMax > 0 && a.RateLimitWindowSec <= 0 {
+		return nil, nil, fmt.Errorf("admin.rateLimitWindowSec must be greater than 0 while admin.rateLimitMax is set, got %d", a.RateLimitWindowSec)
+	}
+	if cfg.Shell.IdleTimeoutSec < 0 {
+		return nil, nil, fmt.Errorf("shell.idleTimeoutSec must not be negative (0 keeps idle shells open), got %d", cfg.Shell.IdleTimeoutSec)
+	}
+
+	var allowed [][]string
+	for i, entry := range a.Allowed {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			// A blank entry names no command: it neither widens nor narrows.
+			continue
+		}
+		toks, err := cmdline.Split(entry)
+		if err != nil {
+			return nil, nil, fmt.Errorf("admin.allowedCommands[%d] %q cannot be read as a command: %v", i, entry, err)
+		}
+		if len(toks) == 0 {
+			return nil, nil, fmt.Errorf("admin.allowedCommands[%d] %q names no command", i, entry)
+		}
+		allowed = append(allowed, toks)
+	}
+
+	keys, err := parseTrustedSigners(a.TrustedSigners, log)
+	if err != nil {
+		return nil, nil, err
+	}
+	return allowed, keys, nil
+}
+
+// NewRunner constructs an admin runner. It refuses a config CheckConfig
+// refuses.
+func NewRunner(cfg *config.Config, log *logging.Logger, callbacks ShellCallbacks) (*Runner, error) {
 	if callbacks.OnOutput == nil {
 		callbacks.OnOutput = func(string, []byte) {}
 	}
@@ -107,33 +165,22 @@ func NewRunner(cfg *config.Config, log *logging.Logger, callbacks ShellCallbacks
 		callbacks.OnClosed = func(string, int, string) {}
 	}
 
-	var allowed [][]string
-	for _, entry := range cfg.Admin.Allowed {
-		entry = strings.TrimSpace(entry)
-		if entry == "" {
-			continue
-		}
-		toks, err := tokenizeCommandLine(entry)
-		if err != nil || len(toks) == 0 {
-			// Warn, not Debug: a dropped entry shrinks the allowlist, and
-			// dropping every entry denies all commands.
-			log.Warn("invalid allowed command entry; ignoring", "entry", entry, "error", err)
-			continue
-		}
-		allowed = append(allowed, toks)
+	allowed, keys, err := readConfig(cfg, log)
+	if err != nil {
+		return nil, err
 	}
 
 	return &Runner{
 		cfg:             cfg,
 		log:             log,
 		callbacks:       callbacks,
-		slots:           make(chan struct{}, max(1, cfg.Admin.MaxConcurrent)),
+		slots:           make(chan struct{}, cfg.Admin.MaxConcurrent),
 		sessions:        make(map[string]*shellSession),
 		allowed:         allowed,
-		trustedKeys:     parseTrustedSigners(cfg.Admin.TrustedSigners, log),
+		trustedKeys:     keys,
 		signatureStrict: cfg.Admin.SignatureTrustStrict,
 		sigCache:        make(map[string]sigCacheEntry),
-	}
+	}, nil
 }
 
 // RunCommand executes a non-interactive command and returns stdout/stderr plus exit metadata.
@@ -162,7 +209,7 @@ func (r *Runner) RunCommand(ctx context.Context, req CommandRequest) CommandResu
 		}
 	}
 
-	cmdTokens, err := tokenizeCommandLine(req.Command)
+	cmdTokens, err := cmdline.Split(req.Command)
 	if err != nil || len(cmdTokens) == 0 {
 		return CommandResult{
 			Error:  fmt.Sprintf("invalid command: %v", err),
@@ -267,7 +314,7 @@ func (r *Runner) SetAllowlist(entries []string) {
 		if entry == "" {
 			continue
 		}
-		toks, err := tokenizeCommandLine(entry)
+		toks, err := cmdline.Split(entry)
 		if err != nil || len(toks) == 0 {
 			continue
 		}
@@ -292,7 +339,7 @@ func (r *Runner) Exec(ctx context.Context, command, cwd string, timeout time.Dur
 	if hasForbiddenShellChars(command) {
 		return CommandResult{Error: "command contains forbidden characters", Stderr: "command blocked: forbidden characters", Summary: CommandSummary{Code: 126}}
 	}
-	tokens, err := tokenizeCommandLine(command)
+	tokens, err := cmdline.Split(command)
 	if err != nil || len(tokens) == 0 {
 		return CommandResult{Error: fmt.Sprintf("invalid command: %v", err), Stderr: "command blocked: invalid command", Summary: CommandSummary{Code: 126}}
 	}
@@ -672,64 +719,6 @@ func hasForbiddenShellChars(s string) bool {
 	return false
 }
 
-// tokenizeCommandLine splits a command line into argv tokens with basic support
-// for single/double quotes and backslash escapes. It does not perform variable
-// expansion or globbing.
-func tokenizeCommandLine(s string) ([]string, error) {
-	var (
-		out      []string
-		cur      strings.Builder
-		inSingle bool
-		inDouble bool
-		escaped  bool
-	)
-
-	flush := func() {
-		if cur.Len() > 0 {
-			out = append(out, cur.String())
-			cur.Reset()
-		}
-	}
-
-	for _, ch := range s {
-		if escaped {
-			cur.WriteRune(ch)
-			escaped = false
-			continue
-		}
-		if ch == '\\' && !inSingle {
-			escaped = true
-			continue
-		}
-		if ch == '\'' && !inDouble {
-			inSingle = !inSingle
-			continue
-		}
-		if ch == '"' && !inSingle {
-			inDouble = !inDouble
-			continue
-		}
-
-		if !inSingle && !inDouble {
-			if ch == ' ' || ch == '\t' {
-				flush()
-				continue
-			}
-		}
-		cur.WriteRune(ch)
-	}
-
-	if escaped {
-		return nil, errors.New("dangling escape")
-	}
-	if inSingle || inDouble {
-		return nil, errors.New("unclosed quote")
-	}
-	flush()
-
-	return out, nil
-}
-
 func sanitizedEnv() []string {
 	// Intentionally minimal, to reduce leakage of secrets into child processes.
 	// Add variables here only when needed for basic command behavior.
@@ -756,13 +745,11 @@ func sanitizedEnv() []string {
 
 func (r *Runner) allowRequest() bool {
 	max := r.cfg.Admin.RateLimitMax
-	if max <= 0 {
+	if max == 0 {
 		return true
 	}
+	// NewRunner refused a window of 0 or less while a limit is set.
 	window := time.Duration(r.cfg.Admin.RateLimitWindowSec) * time.Second
-	if window <= 0 {
-		window = time.Minute
-	}
 
 	now := time.Now()
 	r.rateMu.Lock()
@@ -814,11 +801,4 @@ func exitStatus(err *exec.ExitError) int {
 		return status.ExitStatus()
 	}
 	return 1
-}
-
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }

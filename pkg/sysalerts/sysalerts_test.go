@@ -304,15 +304,13 @@ func TestCategoryAllowed(t *testing.T) {
 }
 
 func TestMonitorSnapshot(t *testing.T) {
-	cfg := MonitorConfig{
-		Enabled:       true,
-		ScanInterval:  60,
-		MaxAlerts:     10,
-		LookbackHours: 1,
-		MaxMessageLen: 100,
-	}
+	cfg := DefaultConfig()
+	cfg.ScanInterval = 60
+	cfg.MaxAlerts = 10
+	cfg.LookbackHours = 1
+	cfg.MaxMessageLen = 100
 
-	m := NewMonitor(cfg, mockLogger{})
+	m := mustMonitor(t, cfg)
 
 	// Initial snapshot should be empty
 	snap := m.Snapshot()
@@ -328,14 +326,10 @@ func TestMonitorSnapshot(t *testing.T) {
 }
 
 func TestMonitorDeduplication(t *testing.T) {
-	cfg := MonitorConfig{
-		Enabled:       true,
-		MaxAlerts:     50,
-		LookbackHours: 1,
-		MaxMessageLen: 500,
-	}
+	cfg := DefaultConfig()
+	cfg.LookbackHours = 1
 
-	m := NewMonitor(cfg, mockLogger{})
+	m := mustMonitor(t, cfg)
 
 	// Simulate processing duplicate entries. Anchor to a minute boundary so the
 	// three timestamps can't straddle one: the dedup ID truncates to the minute
@@ -365,14 +359,11 @@ func TestMonitorDeduplication(t *testing.T) {
 }
 
 func TestMonitorMaxAlerts(t *testing.T) {
-	cfg := MonitorConfig{
-		Enabled:       true,
-		MaxAlerts:     5,
-		LookbackHours: 1,
-		MaxMessageLen: 500,
-	}
+	cfg := DefaultConfig()
+	cfg.MaxAlerts = 5
+	cfg.LookbackHours = 1
 
-	m := NewMonitor(cfg, mockLogger{})
+	m := mustMonitor(t, cfg)
 
 	// Add more alerts than the limit
 	now := time.Now()
@@ -395,14 +386,12 @@ func TestMonitorMaxAlerts(t *testing.T) {
 }
 
 func TestMonitorMessageTruncation(t *testing.T) {
-	cfg := MonitorConfig{
-		Enabled:       true,
-		MaxAlerts:     10,
-		LookbackHours: 1,
-		MaxMessageLen: 50,
-	}
+	cfg := DefaultConfig()
+	cfg.MaxAlerts = 10
+	cfg.LookbackHours = 1
+	cfg.MaxMessageLen = 50
 
-	m := NewMonitor(cfg, mockLogger{})
+	m := mustMonitor(t, cfg)
 
 	// Create a long message
 	longMsg := "kernel panic - " + string(make([]byte, 100)) // Will exceed 50 chars
@@ -466,7 +455,10 @@ func TestAllCategories(t *testing.T) {
 // A condition the agent raised stays in every snapshot: scans that fill the
 // MaxAlerts window with newer alerts do not push it out.
 func TestCondition_SurvivesMaxAlertsTrim(t *testing.T) {
-	m := NewMonitor(MonitorConfig{Enabled: true, MaxAlerts: 3, LookbackHours: 1, MaxMessageLen: 500}, mockLogger{})
+	cfg := DefaultConfig()
+	cfg.MaxAlerts = 3
+	cfg.LookbackHours = 1
+	m := mustMonitor(t, cfg)
 	cond := m.SetCondition("error", CategoryConfig, "Config at /x could not be migrated: the file is read-only.")
 
 	for round := 0; round < 3; round++ {
@@ -510,7 +502,10 @@ func TestCondition_ObeysEnabledAndCategories(t *testing.T) {
 		{"category listed in other case", true, []string{"CONFIG"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := NewMonitor(MonitorConfig{Enabled: tc.enabled, Categories: tc.categories}, mockLogger{})
+			cfg := DefaultConfig()
+			cfg.Enabled = tc.enabled
+			cfg.Categories = tc.categories
+			m := mustMonitor(t, cfg)
 			cond := m.SetCondition("error", CategoryConfig, msg)
 			for i := 0; i < 3; i++ {
 				snap := m.Snapshot()
@@ -526,7 +521,7 @@ func TestCondition_ObeysEnabledAndCategories(t *testing.T) {
 }
 
 func TestSetCondition_Fields(t *testing.T) {
-	m := NewMonitor(MonitorConfig{Enabled: true}, mockLogger{})
+	m := mustMonitor(t, DefaultConfig())
 	a := m.SetCondition("error", CategoryConfig, "msg")
 	if a.Severity != "error" || a.Category != "config" || a.Source != "agent" || a.Count != 1 || a.Message != "msg" {
 		t.Errorf("unexpected alert %+v", a)
@@ -551,7 +546,9 @@ func TestSetCondition_Fields(t *testing.T) {
 }
 
 func TestSetCondition_CutsLongMessageOnCharacterBoundary(t *testing.T) {
-	m := NewMonitor(MonitorConfig{Enabled: true, MaxMessageLen: 20}, mockLogger{})
+	cfg := DefaultConfig()
+	cfg.MaxMessageLen = 20
+	m := mustMonitor(t, cfg)
 	a := m.SetCondition("error", CategoryConfig, strings.Repeat("é", 30))
 	if len(a.Message) > 20 {
 		t.Errorf("message is %d bytes, want at most 20", len(a.Message))
@@ -568,4 +565,59 @@ func containsAlert(alerts []Alert, want Alert) bool {
 		}
 	}
 	return false
+}
+
+func mustMonitor(t *testing.T, cfg MonitorConfig) *Monitor {
+	t.Helper()
+	m, err := NewMonitor(cfg, mockLogger{})
+	if err != nil {
+		t.Fatalf("NewMonitor: %v", err)
+	}
+	return m
+}
+
+// Each limit is required. A value the monitor cannot use was replaced by a
+// default before; now it is refused, naming its setting.
+func TestNewMonitor_RefusesUnusableLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*MonitorConfig)
+		want   string
+	}{
+		{"zero scan interval", func(c *MonitorConfig) { c.ScanInterval = 0 }, "alerts.scanIntervalSec must be greater than 0, got 0"},
+		{"zero max alerts", func(c *MonitorConfig) { c.MaxAlerts = 0 }, "alerts.maxAlerts must be greater than 0, got 0"},
+		{"negative max alerts", func(c *MonitorConfig) { c.MaxAlerts = -1 }, "alerts.maxAlerts must be greater than 0, got -1"},
+		{"zero lookback", func(c *MonitorConfig) { c.LookbackHours = 0 }, "alerts.lookbackHours must be greater than 0, got 0"},
+		{"zero message length", func(c *MonitorConfig) { c.MaxMessageLen = 0 }, "MaxMessageLen must be at least 4, got 0"},
+		// Too short to hold "...": cutting a message to it panicked.
+		{"message length under the marker", func(c *MonitorConfig) { c.MaxMessageLen = 2 }, "MaxMessageLen must be at least 4, got 2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			tc.mutate(&cfg)
+			m, err := NewMonitor(cfg, mockLogger{})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("NewMonitor error = %v, want one containing %q", err, tc.want)
+			}
+			if m != nil {
+				t.Fatal("NewMonitor returned a monitor along with the error")
+			}
+		})
+	}
+}
+
+// The shortest length allowed still cuts a long message without panicking.
+func TestNewMonitor_ShortestMessageLength(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.MaxMessageLen = 4
+	m := mustMonitor(t, cfg)
+	if a := m.SetCondition("error", CategoryConfig, "a long message"); a.Message != "a..." {
+		t.Fatalf("message = %q, want %q", a.Message, "a...")
+	}
+	m.processEntries([]logEntry{{timestamp: time.Now(), message: "kernel panic - long", source: "test"}}, time.Now())
+	for _, a := range m.Snapshot().Alerts {
+		if len(a.Message) > 4 {
+			t.Errorf("message %q is longer than 4 bytes", a.Message)
+		}
+	}
 }

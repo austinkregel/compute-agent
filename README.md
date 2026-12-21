@@ -177,8 +177,12 @@ example `0` for an interval, a count or a timeout (`statsIntervalSec`,
 `admin.maxConcurrent`, `admin.defaultTimeoutSec`, `alerts.maxAlerts`, …),
 `0` for `admin.rateLimitWindowSec` while `admin.rateLimitMax` is set, an unknown
 `logging.level`, `admin.allowlistMode`, `dirBrowse.sshHostKeyPolicy` or
-`kiosk.defaultKind`, or `null` for anything but a list or a map (a `null` list
+`kiosk.defaultKind`, an `admin.allowedCommands` entry that cannot be read as a
+command (an unclosed quote, a trailing backslash, or nothing but quotes) or an
+`admin.trustedSigners` entry that is not a public key, each named by its index,
+or `null` for anything but a list or a map (a `null` list
 or map reads as empty). The same applies to the environment overrides below.
+A blank `admin.allowedCommands` entry names no command and is passed over.
 Where `0` has a meaning it is accepted: `admin.rateLimitMax` `0` turns rate
 limiting off and `shell.idleTimeoutSec` `0` keeps idle shells open. The checks
 are in `Validate` in `pkg/config/config.go`.

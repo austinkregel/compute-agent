@@ -53,7 +53,7 @@ type Session struct {
 	shells  map[string]bool
 }
 
-func newSession(ctx context.Context, conn *websocket.Conn, cfg *config.Config, log *logging.Logger, roots []string, maxBytes int64) *Session {
+func newSession(ctx context.Context, conn *websocket.Conn, cfg *config.Config, log *logging.Logger, roots []string, maxBytes int64) (*Session, error) {
 	s := &Session{
 		conn:     conn,
 		ctx:      ctx,
@@ -67,11 +67,15 @@ func newSession(ctx context.Context, conn *websocket.Conn, cfg *config.Config, l
 	}
 	// A per-connection shell runner whose output is bound to this session's
 	// emitter, so PTY bytes can't leak to another connection.
-	s.shell = admin.NewRunner(cfg, log, admin.ShellCallbacks{
+	shell, err := admin.NewRunner(cfg, log, admin.ShellCallbacks{
 		OnOutput: s.emitShellOutput,
 		OnClosed: s.emitShellClosed,
 	})
-	return s
+	if err != nil {
+		return nil, err
+	}
+	s.shell = shell
+	return s, nil
 }
 
 // dispatch routes one inbound frame. Unknown/forbidden events are ignored.

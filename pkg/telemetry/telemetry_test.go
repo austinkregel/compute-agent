@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/austinkregel/compute-agent/pkg/config"
 	"github.com/austinkregel/compute-agent/pkg/logging"
 	"github.com/austinkregel/compute-agent/pkg/sysalerts"
 	"github.com/shirou/gopsutil/v3/host"
@@ -38,13 +37,11 @@ func (m *mockEmitter) Clear() {
 }
 
 func TestNewPublisher(t *testing.T) {
-	cfg := &config.Config{
-		StatsIntervalSec: 60,
-	}
+	cfg := testConfig(t, 60)
 	log, _ := logging.New(logging.Options{Level: "error"})
 	emitter := &mockEmitter{}
 
-	pub := NewPublisher(cfg, log, emitter)
+	pub := mustPublisher(t, cfg, log, emitter)
 	if pub == nil {
 		t.Fatal("NewPublisher returned nil")
 	}
@@ -60,12 +57,10 @@ func TestNewPublisher(t *testing.T) {
 }
 
 func TestRun_ContextCancellation(t *testing.T) {
-	cfg := &config.Config{
-		StatsIntervalSec: 1,
-	}
+	cfg := testConfig(t, 1)
 	log, _ := logging.New(logging.Options{Level: "error"})
 	emitter := &mockEmitter{}
-	pub := NewPublisher(cfg, log, emitter)
+	pub := mustPublisher(t, cfg, log, emitter)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // Cancel immediately
@@ -77,12 +72,10 @@ func TestRun_ContextCancellation(t *testing.T) {
 }
 
 func TestRun_EmitsStats(t *testing.T) {
-	cfg := &config.Config{
-		StatsIntervalSec: 1,
-	}
+	cfg := testConfig(t, 1)
 	log, _ := logging.New(logging.Options{Level: "error"})
 	emitter := &mockEmitter{}
-	pub := NewPublisher(cfg, log, emitter)
+	pub := mustPublisher(t, cfg, log, emitter)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -117,10 +110,10 @@ func TestRun_EmitsStats(t *testing.T) {
 }
 
 func TestEmitNow_EmitsImmediately(t *testing.T) {
-	cfg := &config.Config{StatsIntervalSec: 60}
+	cfg := testConfig(t, 60)
 	log, _ := logging.New(logging.Options{Level: "error"})
 	emitter := &mockEmitter{}
-	pub := NewPublisher(cfg, log, emitter)
+	pub := mustPublisher(t, cfg, log, emitter)
 
 	pub.EmitNow()
 
@@ -133,12 +126,10 @@ func TestEmitNow_EmitsImmediately(t *testing.T) {
 }
 
 func TestEmitSample_StatsStructure(t *testing.T) {
-	cfg := &config.Config{
-		StatsIntervalSec: 60,
-	}
+	cfg := testConfig(t, 60)
 	log, _ := logging.New(logging.Options{Level: "error"})
 	emitter := &mockEmitter{}
-	pub := NewPublisher(cfg, log, emitter)
+	pub := mustPublisher(t, cfg, log, emitter)
 
 	origBattery := getBatteryInfo
 	origTemps := hostSensorsTemperatures
@@ -220,10 +211,10 @@ func TestEmitSample_StatsStructure(t *testing.T) {
 }
 
 func TestEmitSample_OmitsBatteryAndThermalWhenUnavailable(t *testing.T) {
-	cfg := &config.Config{StatsIntervalSec: 60}
+	cfg := testConfig(t, 60)
 	log, _ := logging.New(logging.Options{Level: "error"})
 	emitter := &mockEmitter{}
-	pub := NewPublisher(cfg, log, emitter)
+	pub := mustPublisher(t, cfg, log, emitter)
 
 	origBattery := getBatteryInfo
 	origTemps := hostSensorsTemperatures
@@ -275,12 +266,10 @@ func TestEmitSample_OmitsBatteryAndThermalWhenUnavailable(t *testing.T) {
 
 func TestEmitSample_PartialStats(t *testing.T) {
 	// This test verifies that partial stats collection doesn't fail
-	cfg := &config.Config{
-		StatsIntervalSec: 60,
-	}
+	cfg := testConfig(t, 60)
 	log, _ := logging.New(logging.Options{Level: "error"})
 	emitter := &mockEmitter{}
-	pub := NewPublisher(cfg, log, emitter)
+	pub := mustPublisher(t, cfg, log, emitter)
 
 	// Should not panic even if some stats fail to collect
 	pub.emitSample()
@@ -292,10 +281,10 @@ func TestEmitSample_PartialStats(t *testing.T) {
 }
 
 func TestEmitSample_ThermalFallbackFromSysfs(t *testing.T) {
-	cfg := &config.Config{StatsIntervalSec: 60}
+	cfg := testConfig(t, 60)
 	log, _ := logging.New(logging.Options{Level: "error"})
 	emitter := &mockEmitter{}
-	pub := NewPublisher(cfg, log, emitter)
+	pub := mustPublisher(t, cfg, log, emitter)
 
 	origBattery := getBatteryInfo
 	origTemps := hostSensorsTemperatures
@@ -335,12 +324,10 @@ func TestEmitSample_ThermalFallbackFromSysfs(t *testing.T) {
 }
 
 func TestRun_IntervalRespected(t *testing.T) {
-	cfg := &config.Config{
-		StatsIntervalSec: 2,
-	}
+	cfg := testConfig(t, 2)
 	log, _ := logging.New(logging.Options{Level: "error"})
 	emitter := &mockEmitter{}
-	pub := NewPublisher(cfg, log, emitter)
+	pub := mustPublisher(t, cfg, log, emitter)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -367,12 +354,10 @@ func TestRun_IntervalRespected(t *testing.T) {
 }
 
 func TestEmitSample_TransportOffline(t *testing.T) {
-	cfg := &config.Config{
-		StatsIntervalSec: 60,
-	}
+	cfg := testConfig(t, 60)
 	log, _ := logging.New(logging.Options{Level: "error"})
 	emitter := &failingEmitter{}
-	pub := NewPublisher(cfg, log, emitter)
+	pub := mustPublisher(t, cfg, log, emitter)
 
 	// Should not panic when transport is offline
 	pub.emitSample()
@@ -389,20 +374,23 @@ func (f *failingEmitter) Emit(event string, payload any) error {
 // out, and in every stats sample when allowed.
 func TestSetAlertCondition_ObeysAlertSettings(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		alerts config.AlertsConfig
-		want   bool
+		name       string
+		enabled    bool
+		categories []string
+		want       bool
 	}{
-		{"disabled", config.AlertsConfig{Enabled: false}, false},
-		{"category excluded", config.AlertsConfig{Enabled: true, Categories: []string{"oom"}}, false},
+		{"disabled", false, nil, false},
+		{"category excluded", true, []string{"oom"}, false},
 		// Listing only config also keeps scanned host alerts out of the sample.
-		{"category allowed", config.AlertsConfig{Enabled: true, Categories: []string{"config"}}, true},
+		{"category allowed", true, []string{"config"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := &config.Config{StatsIntervalSec: 60, Alerts: tc.alerts}
+			cfg := testConfig(t, 60)
+			cfg.Alerts.Enabled = tc.enabled
+			cfg.Alerts.Categories = tc.categories
 			log, _ := logging.New(logging.Options{Level: "error"})
 			emitter := &mockEmitter{}
-			pub := NewPublisher(cfg, log, emitter)
+			pub := mustPublisher(t, cfg, log, emitter)
 
 			want := pub.SetAlertCondition("error", "config", "Config at /x could not be migrated: the file is read-only.")
 			for i := 0; i < 3; i++ {

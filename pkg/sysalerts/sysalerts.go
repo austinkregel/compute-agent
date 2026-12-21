@@ -6,6 +6,7 @@ package sysalerts
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"sort"
 	"sync"
 	"time"
@@ -42,10 +43,10 @@ type AlertSnapshot struct {
 // MonitorConfig configures the alert monitor behavior.
 type MonitorConfig struct {
 	Enabled       bool   // Whether monitoring is enabled
-	ScanInterval  int    // Scan interval in seconds (default 300 = 5 min)
-	MaxAlerts     int    // Maximum alerts to keep (default 50)
-	LookbackHours int    // How far back to scan on startup (default 24)
-	MaxMessageLen int    // Maximum message length before truncation (default 500)
+	ScanInterval  int    // Scan interval in seconds; required (DefaultConfig: 300)
+	MaxAlerts     int    // Maximum alerts to keep; required (DefaultConfig: 50)
+	LookbackHours int    // How far back to scan on startup; required (DefaultConfig: 24)
+	MaxMessageLen int    // Maximum message length before truncation; at least 4 (DefaultConfig: 500)
 	Categories    []string // Filter to specific categories (empty = all)
 }
 
@@ -94,22 +95,31 @@ func DefaultConfig() MonitorConfig {
 	}
 }
 
-// NewMonitor creates a new alert monitor with the given configuration.
-func NewMonitor(cfg MonitorConfig, log Logger) *Monitor {
+// minMessageLen is the shortest MaxMessageLen that can hold a cut message:
+// one character and the "..." marking the cut.
+const minMessageLen = 4
+
+// NewMonitor creates a new alert monitor with the given configuration. Every
+// limit is required: a value it cannot use is refused, naming its setting,
+// rather than replaced by a default.
+func NewMonitor(cfg MonitorConfig, log Logger) (*Monitor, error) {
 	if log == nil {
 		log = noopLogger{}
 	}
-	if cfg.MaxAlerts <= 0 {
-		cfg.MaxAlerts = 50
+	for _, f := range []struct {
+		key   string
+		value int
+	}{
+		{"alerts.scanIntervalSec", cfg.ScanInterval},
+		{"alerts.maxAlerts", cfg.MaxAlerts},
+		{"alerts.lookbackHours", cfg.LookbackHours},
+	} {
+		if f.value <= 0 {
+			return nil, fmt.Errorf("%s must be greater than 0, got %d", f.key, f.value)
+		}
 	}
-	if cfg.LookbackHours <= 0 {
-		cfg.LookbackHours = 24
-	}
-	if cfg.MaxMessageLen <= 0 {
-		cfg.MaxMessageLen = 500
-	}
-	if cfg.ScanInterval <= 0 {
-		cfg.ScanInterval = 300
+	if cfg.MaxMessageLen < minMessageLen {
+		return nil, fmt.Errorf("sysalerts MaxMessageLen must be at least %d, got %d", minMessageLen, cfg.MaxMessageLen)
 	}
 
 	m := &Monitor{
@@ -120,7 +130,7 @@ func NewMonitor(cfg MonitorConfig, log Logger) *Monitor {
 		conditions: make(map[string]Alert),
 		scanSince:  time.Now().Add(-time.Duration(cfg.LookbackHours) * time.Hour),
 	}
-	return m
+	return m, nil
 }
 
 // Snapshot returns the current alert snapshot for transmission: the scanned

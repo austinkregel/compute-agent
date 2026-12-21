@@ -17,8 +17,8 @@ import (
 // readWindowsOHMTemperatures queries the OpenHardwareMonitor HTTP API for temperature sensors.
 // It prefers OHM as the primary source on Windows and returns a normalized slice of TemperatureStat.
 func readWindowsOHMTemperatures(port int) ([]host.TemperatureStat, error) {
-	if port <= 0 {
-		port = 8085
+	if port < 1 || port > 65535 {
+		return nil, fmt.Errorf("openHardwareMonitorPort must be a port number (1-65535), got %d", port)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

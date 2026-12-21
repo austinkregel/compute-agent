@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"testing"
 
 	"github.com/austinkregel/compute-agent/pkg/config"
 )
@@ -27,31 +28,17 @@ func TempConfig(t interface{ Cleanup(func()) }, cfg *config.Config) (string, fun
 	}
 }
 
-// BuildConfig creates a config with sensible defaults for testing.
-func BuildConfig() *config.Config {
-	return &config.Config{
-		ClientID:             "test-client",
-		ServerURL:            "https://test.example.com",
-		AuthToken:            "test-token",
-		StatsIntervalSec:     60,
-		HeartbeatIntervalSec: 20,
-		Admin: config.AdminConfig{
-			EnableShell:       true,
-			Allowed:           []string{"echo", "uptime"},
-			MaxConcurrent:     2,
-			DefaultTimeoutSec: 30,
-		},
-		Transport: config.TransportConfig{
-			SkipTLSVerify: false,
-			Path:          "/socket.io",
-		},
-		Logging: config.LoggingConfig{
-			FilePath: "",
-			Level:    "info",
-		},
-		Shell: config.ShellConfig{
-			Command: "/bin/bash",
-			Args:    []string{"-l"},
-		},
+// Config returns the built-in defaults (config.Defaults) with a test
+// identity: a config the loader would accept, for code under test to build
+// from. Tests change the fields they are about on the returned value.
+func Config(t testing.TB) *config.Config {
+	t.Helper()
+	cfg := config.Defaults()
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://test.example.com"
+	cfg.AuthToken = "test-token"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("the default test config does not validate: %v", err)
 	}
+	return &cfg
 }

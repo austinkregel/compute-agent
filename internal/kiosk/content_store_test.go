@@ -3,6 +3,7 @@ package kiosk
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/austinkregel/compute-agent/pkg/logging"
@@ -152,9 +153,17 @@ func TestDefaultContent(t *testing.T) {
 	if err := store.Load(); err != nil {
 		t.Fatalf("Load() error: %v", err)
 	}
+	mustDefault := func(t *testing.T, cfg Config) Content {
+		t.Helper()
+		c, err := defaultContent(cfg, store)
+		if err != nil {
+			t.Fatalf("defaultContent(%+v) error: %v", cfg, err)
+		}
+		return c
+	}
 
-	t.Run("cold start uses the system page", func(t *testing.T) {
-		c := defaultContent(Config{}, store)
+	t.Run("the system page", func(t *testing.T) {
+		c := mustDefault(t, Config{DefaultKind: "page", DefaultLayout: DefaultLayoutName})
 		if c.Kind != "page" || c.Layout != DefaultLayoutName {
 			t.Fatalf("defaultContent() = {%s %s}, want {page %s}", c.Kind, c.Layout, DefaultLayoutName)
 		}
@@ -164,27 +173,53 @@ func TestDefaultContent(t *testing.T) {
 	})
 
 	t.Run("explicit kinds are honoured", func(t *testing.T) {
-		if c := defaultContent(Config{DefaultKind: "dashboard"}, store); c.Kind != "dashboard" {
+		if c := mustDefault(t, Config{DefaultKind: "dashboard", DefaultLayout: DefaultLayoutName}); c.Kind != "dashboard" {
 			t.Fatalf("kind = %q, want dashboard", c.Kind)
 		}
-		if c := defaultContent(Config{DefaultKind: "blank"}, store); c.Kind != "blank" {
+		if c := mustDefault(t, Config{DefaultKind: "blank", DefaultLayout: DefaultLayoutName}); c.Kind != "blank" {
 			t.Fatalf("kind = %q, want blank", c.Kind)
 		}
 	})
 
 	t.Run("named layout", func(t *testing.T) {
-		c := defaultContent(Config{DefaultKind: "page", DefaultLayout: "wide"}, store)
+		c := mustDefault(t, Config{DefaultKind: "page", DefaultLayout: "wide"})
 		if c.Kind != "page" || c.Layout != "wide" {
 			t.Fatalf("defaultContent() = {%s %s}, want {page wide}", c.Kind, c.Layout)
 		}
 	})
 
 	t.Run("unknown layout falls back to the dashboard", func(t *testing.T) {
-		c := defaultContent(Config{DefaultLayout: "nonexistent"}, store)
+		c := mustDefault(t, Config{DefaultKind: "page", DefaultLayout: "nonexistent"})
 		if c.Kind != "dashboard" {
 			t.Fatalf("kind = %q, want dashboard for a layout that is not in the store", c.Kind)
 		}
 	})
+
+	// An empty or unknown kind was read as "page", and an empty layout as the
+	// system layout. Now each is refused, naming its key.
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+		want string
+	}{
+		{"empty kind", Config{DefaultLayout: DefaultLayoutName}, "kiosk.defaultKind"},
+		{"unknown kind", Config{DefaultKind: "slideshow", DefaultLayout: DefaultLayoutName}, "kiosk.defaultKind"},
+		{"empty layout", Config{DefaultKind: "page"}, "kiosk.defaultLayout must not be empty"},
+		{"blank layout", Config{DefaultKind: "page", DefaultLayout: "  "}, "kiosk.defaultLayout must not be empty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := defaultContent(tc.cfg, store); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("defaultContent(%+v) error = %v, want one containing %q", tc.cfg, err, tc.want)
+			}
+			if err := tc.cfg.Validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Validate(%+v) error = %v, want one containing %q", tc.cfg, err, tc.want)
+			}
+			// New refuses it before anything else, whatever the build.
+			if _, err := New(tc.cfg, nil, nil, t.TempDir()); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("New(%+v) error = %v, want one containing %q", tc.cfg, err, tc.want)
+			}
+		})
+	}
 }
 
 // The 3x2 host-telemetry grid is the shape an unconfigured kiosk shows, and the

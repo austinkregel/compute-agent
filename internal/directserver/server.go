@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"strings"
@@ -16,6 +17,7 @@ import (
 
 	"nhooyr.io/websocket"
 
+	"github.com/austinkregel/compute-agent/pkg/admin"
 	"github.com/austinkregel/compute-agent/pkg/config"
 	"github.com/austinkregel/compute-agent/pkg/logging"
 )
@@ -57,18 +59,24 @@ func New(cfg *config.Config, log *logging.Logger) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	maxConns := dm.MaxConns
-	if maxConns <= 0 {
-		maxConns = 4
+	// Limits are required: a value of 0 or less is refused, naming its key,
+	// rather than replaced by a default.
+	for _, f := range []struct {
+		key   string
+		value int64
+	}{
+		{"directMode.maxConns", int64(dm.MaxConns)},
+		{"directMode.maxUploadBytes", dm.MaxUploadBytes},
+		{"directMode.oidc.probeIntervalSec", int64(dm.OIDC.ProbeIntervalSec)},
+	} {
+		if f.value <= 0 {
+			return nil, fmt.Errorf("%s must be greater than 0, got %d", f.key, f.value)
+		}
 	}
-	maxBytes := dm.MaxUploadBytes
-	if maxBytes <= 0 {
-		maxBytes = 100 << 20
-	}
-	interval := time.Duration(dm.OIDC.ProbeIntervalSec) * time.Second
-	if interval <= 0 {
-		interval = 60 * time.Second
+	// Each connection runs its shells on a runner built from cfg; refuse a
+	// config it cannot be built from now, not at the first connection.
+	if err := admin.CheckConfig(cfg); err != nil {
+		return nil, err
 	}
 
 	return &Server{
@@ -76,9 +84,9 @@ func New(cfg *config.Config, log *logging.Logger) (*Server, error) {
 		log:           log,
 		verifier:      verifier,
 		roots:         roots,
-		maxBytes:      maxBytes,
-		probeInterval: interval,
-		sem:           make(chan struct{}, maxConns),
+		maxBytes:      dm.MaxUploadBytes,
+		probeInterval: time.Duration(dm.OIDC.ProbeIntervalSec) * time.Second,
+		sem:           make(chan struct{}, dm.MaxConns),
 		reloader:      &certReloader{certFile: dm.TLSCertFile, keyFile: dm.TLSKeyFile},
 	}, nil
 }
@@ -271,7 +279,12 @@ func (s *Server) serve(ctx context.Context, conn *websocket.Conn, token string) 
 	defer conn.Close(websocket.StatusNormalClosure, "")
 
 	conn.SetReadLimit(readLimit)
-	session := newSession(connCtx, conn, s.cfg, s.log, s.roots, s.maxBytes)
+	session, err := newSession(connCtx, conn, s.cfg, s.log, s.roots, s.maxBytes)
+	if err != nil {
+		s.log.Error("direct: cannot start a session", "error", err)
+		conn.Close(websocket.StatusInternalError, "session setup failed")
+		return
+	}
 	defer session.close()
 
 	// Honor revocation while connected: re-probe and drop the session if the

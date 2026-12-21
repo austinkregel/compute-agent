@@ -17,7 +17,7 @@ func advertConfig(t *testing.T) *config.Config {
 	keyPath := filepath.Join(dir, "key.pem")
 	writeSelfSigned(t, certPath, keyPath, 42)
 
-	cfg := baseDirectConfig()
+	cfg := baseDirectConfig(t)
 	cfg.DirectMode.TLSCertFile = certPath
 	cfg.DirectMode.TLSKeyFile = keyPath
 	return cfg

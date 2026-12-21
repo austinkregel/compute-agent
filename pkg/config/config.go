@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/austinkregel/compute-agent/pkg/cmdline"
 	"github.com/austinkregel/compute-agent/pkg/fileops"
 	"github.com/austinkregel/compute-agent/pkg/terminal"
 )
@@ -417,8 +418,8 @@ func (c *Config) validateValues() error {
 	if strings.TrimSpace(c.Kiosk.ListenAddr) == "" {
 		return errors.New(`kiosk.listenAddr must not be empty (an empty address listens on every interface; write "0.0.0.0:<port>" for that, or "127.0.0.1:0" for the local default)`)
 	}
-	// A signer the runner cannot read would be dropped at run time, leaving
-	// the host trusting fewer keys than its file lists.
+	// A signer the runner cannot read would leave the host trusting fewer keys
+	// than its file lists; pkg/admin refuses it too, and this names it at load.
 	for i, entry := range c.Admin.TrustedSigners {
 		if _, ok, err := ParseSigner(entry); err != nil || !ok {
 			reason := "it is empty"
@@ -426,6 +427,24 @@ func (c *Config) validateValues() error {
 				reason = err.Error()
 			}
 			return fmt.Errorf("admin.trustedSigners[%d] is not a minisign public key: %s", i, reason)
+		}
+	}
+	// An entry the runner cannot read as a command would leave the host
+	// permitting fewer commands than its file lists; pkg/admin refuses it
+	// too, and this names it at load. Read as pkg/admin reads it: surrounding
+	// space trimmed first. A blank entry names no command, so it neither
+	// widens nor narrows the list.
+	for i, entry := range c.Admin.Allowed {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		argv, err := cmdline.Split(entry)
+		if err != nil {
+			return fmt.Errorf("admin.allowedCommands[%d] %q cannot be read as a command: %v", i, entry, err)
+		}
+		if len(argv) == 0 {
+			return fmt.Errorf("admin.allowedCommands[%d] %q names no command", i, entry)
 		}
 	}
 	if c.OpenHardwareMonitorPort < 1 || c.OpenHardwareMonitorPort > 65535 {
@@ -458,6 +477,14 @@ func (c *Config) validateValues() error {
 		}
 	}
 	return nil
+}
+
+// Defaults returns the built-in defaults: the value each key takes when a
+// config file leaves it out. It holds no clientId, serverUrl or authToken,
+// which have no default. Code that builds a Config rather than loading one
+// starts from here, so that it runs on the values a loaded config would.
+func Defaults() Config {
+	return defaultConfig()
 }
 
 // defaultConfig returns a Config pre-populated with all built-in defaults.

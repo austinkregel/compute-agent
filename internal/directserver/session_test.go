@@ -23,14 +23,18 @@ type client struct {
 
 func connect(t *testing.T, roots ...string) *client {
 	t.Helper()
-	log, cfg := mustLog(t), baseDirectConfig()
+	log, cfg := mustLog(t), baseDirectConfig(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
 		}
 		conn.SetReadLimit(readLimit)
-		session := newSession(r.Context(), conn, cfg, log, roots, 100<<20)
+		session, err := newSession(r.Context(), conn, cfg, log, roots, 100<<20)
+		if err != nil {
+			t.Errorf("newSession: %v", err)
+			return
+		}
 		defer session.close()
 		for {
 			_, data, err := conn.Read(r.Context())
