@@ -26,8 +26,10 @@ func LogConfigMigration(log *logging.Logger, m config.Migration) {
 }
 
 // RaiseConfigMigrationAlert puts an alert on the machine's Overview when the
-// config file needed migrating but could not be rewritten. It stays in every
-// stats sample until the agent restarts, when the file is checked again.
+// config file needed migrating but could not be rewritten. Like every alert it
+// is reported only while alerts.enabled is on and alerts.categories allows the
+// config category; then it is in every stats sample until the agent restarts,
+// when the file is checked again.
 func (a *Agent) RaiseConfigMigrationAlert(m config.Migration) {
 	if m.Err == nil {
 		return

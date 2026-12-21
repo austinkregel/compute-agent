@@ -121,8 +121,8 @@ func TestLogConfigMigration_SilentWhenNothingToDo(t *testing.T) {
 }
 
 // An agent whose config file could not be migrated still starts, on the
-// migrated config, and reports the failure as a machine alert in every stats
-// sample.
+// migrated config, and, where the alert settings allow it, reports the failure
+// as a machine alert in every stats sample.
 func TestRaiseConfigMigrationAlert_InEveryStatsSample(t *testing.T) {
 	path := writeOutdatedConfig(t, 0o400)
 	cfg, m, err := config.LoadAndMigrate(path)
@@ -132,6 +132,8 @@ func TestRaiseConfigMigrationAlert_InEveryStatsSample(t *testing.T) {
 	if m.Err == nil {
 		t.Fatal("expected the rewrite to fail")
 	}
+	// The default is on for Linux only; this test is about where it is on.
+	cfg.Alerts.Enabled = true
 	log, _ := logging.New(logging.Options{Level: "error"})
 	agent, err := New(cfg, "", log)
 	if err != nil {
@@ -171,6 +173,29 @@ func TestRaiseConfigMigrationAlert_InEveryStatsSample(t *testing.T) {
 	// it lacked, and the environment's override.
 	if cfg.AuthToken != "env-secret-token-0003" || cfg.Shell.IdleTimeoutSec != 60 {
 		t.Errorf("config not migrated in memory: token=%q idle=%d", cfg.AuthToken, cfg.Shell.IdleTimeoutSec)
+	}
+}
+
+// With alerts turned off the config alert is not reported either.
+func TestRaiseConfigMigrationAlert_RespectsAlertsDisabled(t *testing.T) {
+	path := writeOutdatedConfig(t, 0o400)
+	cfg, m, err := config.LoadAndMigrate(path)
+	if err != nil || m.Err == nil {
+		t.Fatalf("err=%v migration=%+v", err, m)
+	}
+	cfg.Alerts.Enabled = false
+	log, _ := logging.New(logging.Options{Level: "error"})
+	agent, err := New(cfg, "", log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &recordingEmitter{}
+	agent.telemetry = telemetry.NewPublisher(cfg, log, rec)
+	agent.RaiseConfigMigrationAlert(m)
+	agent.telemetry.EmitNow()
+	raw, _ := json.Marshal(rec.last())
+	if strings.Contains(string(raw), `"category":"config"`) {
+		t.Errorf("config alert reported with alerts disabled: %s", raw)
 	}
 }
 

@@ -128,7 +128,8 @@ running as root.
 Installers write the config file. The agent rewrites it only to migrate it:
 dropping keys it no longer reads and adding missing defaults, never values from
 the environment. A file without write permission is left alone, and so is one
-the agent cannot replace; either raises a `config` alert instead.
+the agent cannot replace; either logs an error and raises a `config` alert,
+which `alerts.enabled` and `alerts.categories` govern like any other alert.
 
 Once the machine has a key of its own, the agent also takes out `authToken`, the shared secret of
 older machines. `compute-agent pair` does that too, and sets `clientId` and `serverUrl`.

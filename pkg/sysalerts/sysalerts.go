@@ -61,8 +61,8 @@ type Monitor struct {
 	scanSince    time.Time
 
 	// conditions are alerts the agent raised about itself (see SetCondition).
-	// They are kept apart from the scanned alerts so that neither the
-	// MaxAlerts trim nor a disabled scanner can drop them.
+	// They are kept apart from the scanned alerts so that the MaxAlerts trim
+	// cannot drop them.
 	conditions map[string]Alert
 }
 
@@ -124,7 +124,8 @@ func NewMonitor(cfg MonitorConfig, log Logger) *Monitor {
 }
 
 // Snapshot returns the current alert snapshot for transmission: the scanned
-// alerts plus every condition set with SetCondition, newest first.
+// alerts plus the conditions set with SetCondition that the settings allow,
+// newest first. With monitoring disabled it holds no alerts at all.
 // This is safe to call concurrently.
 func (m *Monitor) Snapshot() *AlertSnapshot {
 	if m == nil {
@@ -135,8 +136,12 @@ func (m *Monitor) Snapshot() *AlertSnapshot {
 	defer m.mu.RUnlock()
 
 	alerts := make([]Alert, 0, len(m.conditions)+len(m.alerts))
-	for _, c := range m.conditions {
-		alerts = append(alerts, c)
+	if m.cfg.Enabled {
+		for _, c := range m.conditions {
+			if categoryAllowed(c.Category, m.cfg.Categories) {
+				alerts = append(alerts, c)
+			}
+		}
 	}
 	alerts = append(alerts, m.alerts...)
 	sort.SliceStable(alerts, func(i, j int) bool {
@@ -154,36 +159,23 @@ func (m *Monitor) Snapshot() *AlertSnapshot {
 		}
 	}
 
-	since, lastScan := m.scanSince, m.lastScanTime
-	if !m.cfg.Enabled {
-		// Nothing is scanned, so the conditions are the whole snapshot: its
-		// window opens at the oldest of them, and it is current as of now.
-		lastScan = time.Now()
-		since = lastScan
-		for _, c := range m.conditions {
-			if t, err := time.Parse(time.RFC3339, c.Timestamp); err == nil && t.Before(since) {
-				since = t
-			}
-		}
-	}
-
 	return &AlertSnapshot{
 		Alerts:       alerts,
-		Since:        since.UTC().Format(time.RFC3339),
+		Since:        m.scanSince.UTC().Format(time.RFC3339),
 		TotalCount:   len(alerts),
 		HasCritical:  hasCritical,
-		LastScanTime: lastScan.UTC().Format(time.RFC3339),
+		LastScanTime: m.lastScanTime.UTC().Format(time.RFC3339),
 	}
 }
 
 // SetCondition raises an alert for a condition the agent found in itself,
 // such as a config file it could not rewrite. The alert's source is
-// SourceAgent; its message is cut to MaxMessageLen. It stays in every
-// Snapshot until ClearCondition is called with the returned alert's ID:
-// it is not subject to the MaxAlerts trim, the scan window, the category
-// filter (which selects what the log scanner collects), or alerts.enabled
-// (which turns the log scanner off). Setting the same severity, category and
-// message again keeps the first alert, and its time.
+// SourceAgent; its message is cut to MaxMessageLen. It obeys the same settings
+// as the scanned alerts: it is in a Snapshot only while monitoring is enabled
+// and its category is allowed (an empty category list allows all). While
+// allowed, it stays in every Snapshot until ClearCondition is called with the
+// returned alert's ID; the MaxAlerts trim does not drop it. Setting the same
+// severity, category and message again keeps the first alert, and its time.
 func (m *Monitor) SetCondition(severity, category, message string) Alert {
 	msg := message
 	if len(msg) > m.cfg.MaxMessageLen {
