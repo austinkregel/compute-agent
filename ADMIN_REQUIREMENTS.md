@@ -186,7 +186,7 @@ Privilege- and safety-relevant settings, with defaults:
 | `admin.defaultTimeoutSec` | `30` | Per-command timeout |
 | `admin.requireToken` | `false` | Per-request token on `admin_run` only |
 | `admin.rateLimitMax` | `0` | 0 disables rate limiting |
-| `admin.rateLimitWindowSec` | `60` when limiting | Window length |
+| `admin.rateLimitWindowSec` | `60` | Window length; must be above 0 while `rateLimitMax` is set |
 | `admin.trustedSigners` | one built-in key | Signature-based allowlist bypass |
 | `admin.signatureTrustStrict` | `false` | Disables that bypass |
 | `dirBrowse.allowedRoots` | none | Empty is unrestricted for listing |

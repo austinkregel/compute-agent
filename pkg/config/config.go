@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -320,6 +321,11 @@ func load(path string) (*Config, loadedFile, error) {
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return nil, loadedFile{}, fmt.Errorf("parse config: %w", err)
 	}
+	// Unmarshal leaves a field's default in place for a null, which would
+	// pass the default off as the file's value.
+	if err := rejectNulls(raw); err != nil {
+		return nil, loadedFile{}, err
+	}
 	// A revoked release key gives way to its successor, in memory and, by
 	// migration, in the file.
 	signers, _, err := rotateRevokedSigners(cfg.Admin.TrustedSigners)
@@ -341,7 +347,9 @@ func load(path string) (*Config, loadedFile, error) {
 	return &cfg, loadedFile{raw: raw, version: fileops.Version(info), migrated: migrated}, nil
 }
 
-// Validate ensures the minimum viable fields are set.
+// Validate ensures the minimum viable fields are set, and that no value is one
+// the agent could only run on by putting a default in its place: such a value
+// is refused, naming its key, never replaced.
 func (c *Config) Validate() error {
 	switch {
 	case strings.TrimSpace(c.ClientID) == "":
@@ -357,6 +365,78 @@ func (c *Config) Validate() error {
 		}
 		if strings.Contains(account, "*") {
 			return fmt.Errorf("shell.passwordless: %q is a pattern; it takes the names of accounts", account)
+		}
+	}
+	return c.validateValues()
+}
+
+// validateValues refuses values that the code reading them would otherwise
+// replace by a default, or could not run on at all.
+func (c *Config) validateValues() error {
+	for _, f := range []struct {
+		key   string
+		value int64
+	}{
+		{"statsIntervalSec", int64(c.StatsIntervalSec)},
+		{"heartbeatIntervalSec", int64(c.HeartbeatIntervalSec)},
+		{"pongTimeoutSec", int64(c.PongTimeoutSec)},
+		{"updateCheckIntervalHours", int64(c.UpdateCheckIntervalHours)},
+		{"admin.maxConcurrent", int64(c.Admin.MaxConcurrent)},
+		{"admin.defaultTimeoutSec", int64(c.Admin.DefaultTimeoutSec)},
+		{"transport.maxClockSkewSec", int64(c.Transport.MaxClockSkewSec)},
+		{"alerts.scanIntervalSec", int64(c.Alerts.ScanIntervalSec)},
+		{"alerts.maxAlerts", int64(c.Alerts.MaxAlerts)},
+		{"alerts.lookbackHours", int64(c.Alerts.LookbackHours)},
+		{"directMode.maxConns", int64(c.DirectMode.MaxConns)},
+		{"directMode.maxUploadBytes", c.DirectMode.MaxUploadBytes},
+		{"directMode.oidc.probeIntervalSec", int64(c.DirectMode.OIDC.ProbeIntervalSec)},
+	} {
+		if f.value <= 0 {
+			return fmt.Errorf("%s must be greater than 0, got %d", f.key, f.value)
+		}
+	}
+	for _, f := range []struct {
+		key   string
+		value int
+		what  string
+	}{
+		{"admin.rateLimitMax", c.Admin.RateLimitMax, "0 turns rate limiting off"},
+		{"shell.idleTimeoutSec", c.Shell.IdleTimeoutSec, "0 keeps idle shells open"},
+	} {
+		if f.value < 0 {
+			return fmt.Errorf("%s must not be negative (%s), got %d", f.key, f.what, f.value)
+		}
+	}
+	if c.Admin.RateLimitMax > 0 && c.Admin.RateLimitWindowSec <= 0 {
+		return fmt.Errorf("admin.rateLimitWindowSec must be greater than 0 while admin.rateLimitMax is set, got %d", c.Admin.RateLimitWindowSec)
+	}
+	if c.OpenHardwareMonitorPort < 1 || c.OpenHardwareMonitorPort > 65535 {
+		return fmt.Errorf("openHardwareMonitorPort must be a port number (1-65535), got %d", c.OpenHardwareMonitorPort)
+	}
+	for _, f := range []struct{ key, value string }{
+		{"transport.path", c.Transport.Path},
+		{"kiosk.defaultLayout", c.Kiosk.DefaultLayout},
+		{"directMode.oidc.requiredScope", c.DirectMode.OIDC.RequiredScope},
+	} {
+		if strings.TrimSpace(f.value) == "" {
+			return fmt.Errorf("%s must not be empty", f.key)
+		}
+	}
+	for _, f := range []struct {
+		key     string
+		value   string
+		allowed []string
+	}{
+		// Empty is documented as merge, which is also the default.
+		{"admin.allowlistMode", c.Admin.AllowlistMode, []string{"", AllowlistModeMerge, AllowlistModeCPAuthoritative}},
+		// As pkg/logging reads it: case and surrounding space do not matter.
+		{"logging.level", strings.ToLower(strings.TrimSpace(c.Logging.Level)), []string{"debug", "info", "warn", "warning", "error"}},
+		// As pkg/dirbrowse reads it: surrounding space does not matter.
+		{"dirBrowse.sshHostKeyPolicy", strings.TrimSpace(c.DirBrowse.SSHHostKeyPolicy), []string{"known_hosts", "insecure_accept_any"}},
+		{"kiosk.defaultKind", c.Kiosk.DefaultKind, []string{"page", "dashboard", "blank"}},
+	} {
+		if !slices.Contains(f.allowed, f.value) {
+			return fmt.Errorf("%s: %q is not one of %q", f.key, f.value, f.allowed)
 		}
 	}
 	return nil
@@ -387,6 +467,8 @@ func defaultConfig() Config {
 		Admin: AdminConfig{
 			MaxConcurrent:     1,
 			DefaultTimeoutSec: 30,
+			// Used only once rateLimitMax is above 0.
+			RateLimitWindowSec: 60,
 			// The Crucible release signing key (see ReleaseKey). Overridable
 			// per host via the config file's admin.trustedSigners.
 			TrustedSigners: []string{ReleaseKey},
@@ -444,11 +526,6 @@ func (c *Config) applyPostMerge() {
 	// LOG_FILE env var overrides when no explicit file path was provided
 	if env := os.Getenv("LOG_FILE"); env != "" {
 		c.Logging.FilePath = env
-	}
-
-	// Rate-limit window defaults to 60s only when a rate limit is configured
-	if c.Admin.RateLimitMax > 0 && c.Admin.RateLimitWindowSec <= 0 {
-		c.Admin.RateLimitWindowSec = 60
 	}
 
 	// Ensure SMBProfiles map is never nil (slice/map zero-values from JSON "null")

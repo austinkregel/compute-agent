@@ -170,6 +170,19 @@ The agent always connects to `transport.path` (default `/ws/agent`), replacing a
 
 The full set of fields is in [`pkg/config/config.go`](pkg/config/config.go).
 
+Only a key missing from the file takes its default. A value the file sets,
+including `[]`, `""`, `0` and `false`, is used as written. A value the agent
+cannot run on is refused at start, naming the key, rather than replaced: for
+example `0` for an interval, a count or a timeout (`statsIntervalSec`,
+`admin.maxConcurrent`, `admin.defaultTimeoutSec`, `alerts.maxAlerts`, …),
+`0` for `admin.rateLimitWindowSec` while `admin.rateLimitMax` is set, an unknown
+`logging.level`, `admin.allowlistMode`, `dirBrowse.sshHostKeyPolicy` or
+`kiosk.defaultKind`, or `null` for anything but a list or a map (a `null` list
+or map reads as empty). The same applies to the environment overrides below.
+Where `0` has a meaning it is accepted: `admin.rateLimitMax` `0` turns rate
+limiting off and `shell.idleTimeoutSec` `0` keeps idle shells open. The checks
+are in `Validate` in `pkg/config/config.go`.
+
 Environment overrides:
 
 | Variable | Effect |
@@ -210,9 +223,9 @@ at all and the migration fails with that reason. Other systems always use the
 rename.
 
 What gets written is the file over the defaults only, taken before environment
-overrides and the values the agent derives from other fields (such as
-`LOG_FILE`, or the 60-second `admin.rateLimitWindowSec` default when only
-`rateLimitMax` is set). A token supplied through `AUTH_TOKEN` is never written.
+overrides and the values the agent derives from them (such as `LOG_FILE`). A
+token supplied through `AUTH_TOKEN` is never written. A value the file sets is
+never replaced by a default; only a missing key takes one.
 The file is rewritten only once the config has loaded and validated. Defaults
 written this way stay in the file: a later release that changes a default does
 not change it for this machine.

@@ -295,14 +295,18 @@ func TestLoadAndMigrate_PostMergeValuesNotPersisted(t *testing.T) {
 		t.Fatalf("expected a rewrite, got %+v", m)
 	}
 	// applyPostMerge derived these in memory...
-	if cfg.Admin.RateLimitWindowSec != 60 || cfg.Logging.FilePath != "/env/derived.log" || cfg.DirBrowse.SMBProfiles == nil {
-		t.Fatalf("post-merge values not applied in memory: window=%d log=%q smb=%v",
-			cfg.Admin.RateLimitWindowSec, cfg.Logging.FilePath, cfg.DirBrowse.SMBProfiles)
+	if cfg.Logging.FilePath != "/env/derived.log" || cfg.DirBrowse.SMBProfiles == nil {
+		t.Fatalf("post-merge values not applied in memory: log=%q smb=%v",
+			cfg.Logging.FilePath, cfg.DirBrowse.SMBProfiles)
 	}
-	// ...but the file holds what it said, over the defaults.
+	// ...but the file holds what it said, over the defaults. The rate-limit
+	// window is a plain default, so the file gets it like any missing key.
 	file := readJSON(t, path)
-	if got, _ := lookup(file, "admin.rateLimitWindowSec"); got != float64(0) {
-		t.Errorf("file admin.rateLimitWindowSec = %v, want 0", got)
+	if cfg.Admin.RateLimitWindowSec != 60 {
+		t.Errorf("admin.rateLimitWindowSec = %d, want the default 60", cfg.Admin.RateLimitWindowSec)
+	}
+	if got, _ := lookup(file, "admin.rateLimitWindowSec"); got != float64(60) {
+		t.Errorf("file admin.rateLimitWindowSec = %v, want 60", got)
 	}
 	if got, _ := lookup(file, "logging.file"); got != "agent.log" {
 		t.Errorf("file logging.file = %v, want agent.log", got)

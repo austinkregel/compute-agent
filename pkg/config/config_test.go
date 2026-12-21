@@ -40,7 +40,7 @@ func TestLoad_ValidFile(t *testing.T) {
 		AuthToken: "secret-token",
 	}
 
-	data, err := json.Marshal(cfg)
+	data, err := identityFile(cfg)
 	if err != nil {
 		t.Fatalf("marshal config: %v", err)
 	}
@@ -96,7 +96,7 @@ func TestLoad_EnvOverrides(t *testing.T) {
 		AuthToken: "file-token",
 	}
 
-	data, err := json.Marshal(cfg)
+	data, err := identityFile(cfg)
 	if err != nil {
 		t.Fatalf("marshal config: %v", err)
 	}
@@ -179,62 +179,62 @@ func TestValidate_RequiredFields(t *testing.T) {
 	}{
 		{
 			name: "valid config",
-			cfg: &Config{
+			cfg: withDefaults(Config{
 				ClientID:  "test",
 				ServerURL: "https://example.com",
 				AuthToken: "token",
-			},
+			}),
 			wantErr: false,
 		},
 		{
 			name: "missing clientId",
-			cfg: &Config{
+			cfg: withDefaults(Config{
 				ServerURL: "https://example.com",
 				AuthToken: "token",
-			},
+			}),
 			wantErr: true,
 		},
 		{
 			name: "missing serverUrl",
-			cfg: &Config{
+			cfg: withDefaults(Config{
 				ClientID:  "test",
 				AuthToken: "token",
-			},
+			}),
 			wantErr: true,
 		},
 		{
 			name: "missing authToken",
-			cfg: &Config{
+			cfg: withDefaults(Config{
 				ClientID:  "test",
 				ServerURL: "https://example.com",
-			},
+			}),
 			wantErr: true,
 		},
 		{
 			name: "whitespace clientId",
-			cfg: &Config{
+			cfg: withDefaults(Config{
 				ClientID:  "   ",
 				ServerURL: "https://example.com",
 				AuthToken: "token",
-			},
+			}),
 			wantErr: true,
 		},
 		{
 			name: "whitespace serverUrl",
-			cfg: &Config{
+			cfg: withDefaults(Config{
 				ClientID:  "test",
 				ServerURL: "   ",
 				AuthToken: "token",
-			},
+			}),
 			wantErr: true,
 		},
 		{
 			name: "whitespace authToken",
-			cfg: &Config{
+			cfg: withDefaults(Config{
 				ClientID:  "test",
 				ServerURL: "https://example.com",
 				AuthToken: "   ",
-			},
+			}),
 			wantErr: true,
 		},
 	}
@@ -417,7 +417,7 @@ func TestLoad_WithEnvLogFile(t *testing.T) {
 		AuthToken: "token",
 	}
 
-	data, err := json.Marshal(cfg)
+	data, err := identityFile(cfg)
 	if err != nil {
 		t.Fatalf("marshal config: %v", err)
 	}
@@ -493,4 +493,21 @@ func TestLoad_Passwordless(t *testing.T) {
 	if got, err := load(t, `{"passwordless": ["grace"]}`); err != nil || !slices.Equal(got, []string{"root", "ada"}) {
 		t.Errorf("from the environment: %q, %v", got, err)
 	}
+}
+
+// identityFile is a config file holding only the identity of cfg, so every
+// other key takes its default.
+func identityFile(cfg *Config) ([]byte, error) {
+	return json.Marshal(map[string]string{
+		"clientId":  cfg.ClientID,
+		"serverUrl": cfg.ServerURL,
+		"authToken": cfg.AuthToken,
+	})
+}
+
+// withDefaults is the default config with the identity of c.
+func withDefaults(c Config) *Config {
+	cfg := defaultConfig()
+	cfg.ClientID, cfg.ServerURL, cfg.AuthToken = c.ClientID, c.ServerURL, c.AuthToken
+	return &cfg
 }
