@@ -25,7 +25,7 @@ func (f *fakeCap) Probe(ctx context.Context) Info {
 
 func TestRegistry_ProbeAllPopulatesSnapshot(t *testing.T) {
 	r := New()
-	r.Register(&fakeCap{name: "docker", info: Info{State: StateEnabled}})
+	r.Register(&fakeCap{name: "thermal", info: Info{State: StateEnabled}})
 	r.Register(&fakeCap{name: "battery", info: Info{State: StateUnavailable, Detail: "no battery devices"}})
 
 	r.ProbeAll(context.Background())
@@ -34,20 +34,20 @@ func TestRegistry_ProbeAllPopulatesSnapshot(t *testing.T) {
 	if len(snap) != 2 {
 		t.Fatalf("expected 2 capabilities in snapshot, got %d", len(snap))
 	}
-	if snap["docker"].State != StateEnabled {
-		t.Errorf("expected docker StateEnabled, got %q", snap["docker"].State)
+	if snap["thermal"].State != StateEnabled {
+		t.Errorf("expected thermal StateEnabled, got %q", snap["thermal"].State)
 	}
 	if snap["battery"].State != StateUnavailable {
 		t.Errorf("expected battery StateUnavailable, got %q", snap["battery"].State)
 	}
-	if snap["docker"].LastProbe == "" {
+	if snap["thermal"].LastProbe == "" {
 		t.Error("expected LastProbe to be stamped")
 	}
 }
 
 func TestRegistry_RefreshDynamicOnlyProbesDynamicCapabilities(t *testing.T) {
 	r := New()
-	dyn := &fakeCap{name: "docker", dynamic: true, info: Info{State: StateEnabled}}
+	dyn := &fakeCap{name: "thermal", dynamic: true, info: Info{State: StateEnabled}}
 	static := &fakeCap{name: "kiosk", dynamic: false, info: Info{State: StateAvailable}}
 	r.Register(dyn)
 	r.Register(static)
@@ -68,12 +68,12 @@ func TestRegistry_RefreshDynamicOnlyProbesDynamicCapabilities(t *testing.T) {
 
 func TestRegistry_Has(t *testing.T) {
 	r := New()
-	r.Register(&fakeCap{name: "docker", info: Info{State: StateEnabled}})
+	r.Register(&fakeCap{name: "thermal", info: Info{State: StateEnabled}})
 	r.Register(&fakeCap{name: "kiosk", info: Info{State: StateAvailable}})
 	r.ProbeAll(context.Background())
 
-	if !r.Has("docker") {
-		t.Error("expected Has(docker) true for StateEnabled")
+	if !r.Has("thermal") {
+		t.Error("expected Has(thermal) true for StateEnabled")
 	}
 	if r.Has("kiosk") {
 		t.Error("expected Has(kiosk) false for StateAvailable (not Enabled)")

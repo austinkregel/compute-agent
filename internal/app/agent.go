@@ -23,7 +23,6 @@ import (
 	"github.com/austinkregel/compute-agent/pkg/config"
 	"github.com/austinkregel/compute-agent/pkg/deviceauth"
 	"github.com/austinkregel/compute-agent/pkg/dirbrowse"
-	"github.com/austinkregel/compute-agent/pkg/docker"
 	"github.com/austinkregel/compute-agent/pkg/fileops"
 	"github.com/austinkregel/compute-agent/pkg/logging"
 	"github.com/austinkregel/compute-agent/pkg/telemetry"
@@ -192,22 +191,6 @@ func New(cfg *config.Config, cfgPath string, log *logging.Logger) (*Agent, error
 		KioskSaveLayout: agent.handleKioskSaveLayout,
 		KioskGetLayouts: agent.handleKioskGetLayouts,
 
-		SwarmInfo:        agent.handleSwarmInfo,
-		SwarmInit:        agent.handleSwarmInit,
-		SwarmJoin:        agent.handleSwarmJoin,
-		SwarmLeave:       agent.handleSwarmLeave,
-		SwarmNodeList:    agent.handleSwarmNodeList,
-		SwarmServiceList: agent.handleSwarmServiceList,
-		SwarmServiceLogs: agent.handleSwarmServiceLogs,
-		SwarmNetworkList: agent.handleSwarmNetworkList,
-		SwarmStackList:   agent.handleSwarmStackList,
-
-		ContainerInventory: agent.handleContainerInventory,
-		StackStatus:        agent.handleStackStatus,
-		ComposeScan:        agent.handleComposeScan,
-		ComposeParse:       agent.handleComposeParse,
-		ContainerLogs:      agent.handleContainerLogs,
-
 		SMSSend:            agent.handleSMSSend,
 		SMSThreadRequest:   agent.handleSMSThreadRequest,
 		SMSMessagesRequest: agent.handleSMSMessagesRequest,
@@ -237,18 +220,6 @@ func New(cfg *config.Config, cfgPath string, log *logging.Logger) (*Agent, error
 	pub := telemetry.NewPublisher(cfg, log.With("component", "telemetry"), t)
 	pub.SharedSecretPresent = agent.identity.sharedSecretPresent
 
-	// Wire Docker client if enabled
-	var dc *docker.Client
-	if cfg.Docker.Enabled {
-		dc = docker.NewClient(cfg.Docker.SocketPath)
-		if dc != nil {
-			log.Info("docker integration enabled", "available", dc.Available())
-			pub.SetDockerClient(dc)
-		} else {
-			log.Info("docker integration enabled but daemon unavailable; degrading gracefully")
-		}
-	}
-	agent.caps.Register(dockerCap{enabled: cfg.Docker.Enabled, client: dc})
 	agent.caps.Register(batteryCap{})
 	agent.caps.Register(thermalCap{})
 	agent.caps.Register(fileCap{})
@@ -382,9 +353,6 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	if a.cfg.Reporting() {
 		go a.runUpdateChecks(ctx)
-	} else {
-		go a.runDockerEventWatcher()
-		go a.runContainerMetricsEmitter()
 	}
 
 	if a.direct != nil {
@@ -1373,15 +1341,6 @@ func summarizeCommandForLog(cmd string) (base string, preview string, truncated 
 	s := strings.TrimSpace(cmd)
 	if s == "" {
 		return "", "", false
-	}
-
-	// Special-case the cron update pipeline to avoid logging b64 payloads.
-	if strings.Contains(s, "base64") && strings.Contains(s, "crontab") && strings.Contains(s, "echo") && strings.Contains(s, "|") {
-		fields := strings.Fields(s)
-		if len(fields) > 0 {
-			base = fields[0]
-		}
-		return base, "cron update pipeline (redacted)", true
 	}
 
 	fields := strings.Fields(s)

@@ -110,8 +110,6 @@ render_config() {
       --argjson enableAlerts "$CFG_ENABLE_ALERTS" \
       --argjson alertsScanIntervalSec "$CFG_ALERTS_SCAN_INTERVAL" \
       --argjson dirBrowseRoots "$CFG_DIRBROWSE_ROOTS" \
-      --argjson dockerEnabled "$CFG_DOCKER_ENABLED" \
-      --arg dockerSocket "$CFG_DOCKER_SOCKET" \
       --arg logFile "$CFG_LOG_FILE" \
       '{
         clientId: $clientId,
@@ -153,7 +151,6 @@ render_config() {
           lookbackHours: 24,
           categories: []
         },
-        docker: { enabled: $dockerEnabled, socketPath: $dockerSocket },
         variant: { desired: "headless" }
       }' > "$tmp"
   )
@@ -193,7 +190,6 @@ register() {
 collect_common_defaults() {
   CFG_UPDATE_CHECK="false"
   CFG_LOG_FILE="/data/agent.log"
-  CFG_DOCKER_SOCKET=""
 }
 
 collect_from_options() {
@@ -226,8 +222,6 @@ collect_from_options() {
 
   # Supervisor-mapped volumes (see the add-on's config.yaml `map:` block).
   CFG_DIRBROWSE_ROOTS='["/homeassistant","/share","/ssl","/media","/data"]'
-  # No Docker socket is mapped into an add-on container.
-  CFG_DOCKER_ENABLED="false"
 }
 
 collect_from_env() {
@@ -260,9 +254,6 @@ collect_from_env() {
   CFG_ALERTS_SCAN_INTERVAL=$(to_int ALERTS_SCAN_INTERVAL_SEC "$(env_or ALERTS_SCAN_INTERVAL_SEC "300")")
   CFG_ALLOWED_COMMANDS=$(json_list_from_csv "${ADMIN_ALLOWED_COMMANDS:-}")
   CFG_ALLOWED_CWDS=$(json_list_from_csv "${ADMIN_ALLOWED_CWDS:-}")
-
-  CFG_DOCKER_ENABLED=$(to_bool AGENT_DOCKER_ENABLED "$(env_or AGENT_DOCKER_ENABLED "true")")
-  CFG_DOCKER_SOCKET=$(env_or AGENT_DOCKER_SOCKET "")
 
   # Default file roots stay narrow: the agent's own /data volume, plus the host
   # filesystem only when the operator explicitly mounted it. Widen deliberately

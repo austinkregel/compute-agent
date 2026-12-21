@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/austinkregel/compute-agent/pkg/admin"
 	"github.com/austinkregel/compute-agent/pkg/config"
 	"github.com/austinkregel/compute-agent/pkg/logging"
 	"github.com/austinkregel/compute-agent/pkg/transport"
@@ -169,6 +170,51 @@ func TestAdminRun_AuthenticatedRequest_Allows(t *testing.T) {
 
 	if _, err := os.Stat(target); err != nil {
 		t.Fatalf("expected authenticated admin_run to be allowed, stat error: %v", err)
+	}
+}
+
+// admin_run once applied `echo <b64> | base64 -d | crontab -` by piping the
+// decoded text into `crontab -`. It must now be refused like any other shell
+// pipeline, even with every command in it allowlisted. Where /bin/sh exists, a
+// stand-in `crontab` first on PATH records whether it ran.
+func TestAdminRun_CrontabPipelineRefused(t *testing.T) {
+	bin := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "crontab-ran")
+	stub := "#!/bin/sh\n: > '" + marker + "'\n"
+	if err := os.WriteFile(filepath.Join(bin, "crontab"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	cfg := &config.Config{
+		ClientID:  "test-client",
+		ServerURL: "https://example.com",
+		AuthToken: "test-token",
+		Transport: config.TransportConfig{Path: "/socket.io"},
+		Admin: config.AdminConfig{
+			Allowed:       []string{"echo", "base64", "base64 -d", "crontab", "crontab -"},
+			MaxConcurrent: 1,
+		},
+		Shell: config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
+	}
+	log, _ := logging.New(logging.Options{Level: "error"})
+	agent, err := New(cfg, "", log)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pipeline := "echo KiAqICogKiAqIGlkCg== | base64 -d | crontab -"
+	agent.handleAdminRun(transport.AdminCommand{
+		Cmd: transport.CommandSpec{Command: pipeline, TimeoutSec: 5},
+	})
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("crontab ran: admin_run applied the pipeline")
+	}
+
+	// handleAdminRun only emits its result; the runner it uses shows the refusal.
+	res := agent.admin.RunCommand(context.Background(), admin.CommandRequest{Command: pipeline, Timeout: 5 * time.Second})
+	if res.Summary.Code != 126 || res.Error != "command contains forbidden characters" {
+		t.Errorf("want refusal (126, forbidden characters), got code=%d error=%q", res.Summary.Code, res.Error)
 	}
 }
 
@@ -555,11 +601,13 @@ func TestSummarizeCommandForLog(t *testing.T) {
 			wantTruncated: false,
 		},
 		{
-			name:          "cron update pipeline",
+			// No longer special-cased: the runner refuses this pipeline, and
+			// it is summarized like any other command.
+			name:          "crontab pipeline",
 			cmd:           "echo 'abc' | base64 -d | crontab -",
 			wantBase:      "echo",
-			wantPreview:   "cron update pipeline (redacted)",
-			wantTruncated: true,
+			wantPreview:   "echo 'abc' | base64 -d | crontab -",
+			wantTruncated: false,
 		},
 		{
 			name:          "long command truncated",

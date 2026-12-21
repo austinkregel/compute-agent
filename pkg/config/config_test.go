@@ -279,10 +279,6 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Logging.Level != "info" {
 		t.Errorf("expected default Logging.Level 'info', got %q", cfg.Logging.Level)
 	}
-	if !cfg.Docker.Enabled {
-		t.Error("expected Docker.Enabled to default to true")
-	}
-
 	if runtime.GOOS == "windows" {
 		if cfg.Shell.Command != "cmd.exe" {
 			t.Errorf("expected Windows shell 'cmd.exe', got %q", cfg.Shell.Command)
@@ -323,10 +319,8 @@ func TestDeepMerge_RespectsExistingValues(t *testing.T) {
 		},
 		"shell": {
 			"command": "/bin/zsh",
-			"args": ["-c"]
-		},
-		"docker": {
-			"enabled": false
+			"args": ["-c"],
+			"login": false
 		}
 	}`
 
@@ -363,8 +357,8 @@ func TestDeepMerge_RespectsExistingValues(t *testing.T) {
 	if cfg.Shell.Command != "/bin/zsh" {
 		t.Errorf("expected Shell.Command to remain '/bin/zsh', got %q", cfg.Shell.Command)
 	}
-	if cfg.Docker.Enabled {
-		t.Error("expected Docker.Enabled to remain false when explicitly set")
+	if cfg.Shell.Login {
+		t.Error("expected Shell.Login to remain false when explicitly set")
 	}
 }
 
@@ -390,9 +384,6 @@ func TestDeepMerge_NewFieldsGetDefaults(t *testing.T) {
 
 	if cfg.StatsIntervalSec != 30 {
 		t.Errorf("expected user-specified StatsIntervalSec 30, got %d", cfg.StatsIntervalSec)
-	}
-	if !cfg.Docker.Enabled {
-		t.Error("expected Docker.Enabled to default to true for old config without docker section")
 	}
 	if cfg.Transport.MaxClockSkewSec != 300 {
 		t.Errorf("expected Transport.MaxClockSkewSec to default to 300, got %d", cfg.Transport.MaxClockSkewSec)

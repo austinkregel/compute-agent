@@ -6,46 +6,12 @@ import (
 	"github.com/austinkregel/compute-agent/internal/directserver"
 	"github.com/austinkregel/compute-agent/internal/kiosk"
 	"github.com/austinkregel/compute-agent/pkg/capability"
-	"github.com/austinkregel/compute-agent/pkg/docker"
 	"github.com/austinkregel/compute-agent/pkg/telemetry"
 	"github.com/austinkregel/compute-agent/pkg/telephony"
 )
 
-// dockerCap adapts the existing config-flag + live-Ping Docker client
-// (agent.New's cfg.Docker.Enabled block, pkg/docker.Client.Available) into the
-// centralized capability registry. No new detection logic — just a wrapper
-// around what the agent already computes for telemetry.
-type dockerCap struct {
-	enabled bool
-	client  *docker.Client
-}
-
-func (dockerCap) Name() string  { return "docker" }
-func (dockerCap) Dynamic() bool { return true }
-
-func (d dockerCap) Probe(ctx context.Context) capability.Info {
-	if !d.enabled {
-		return capability.Info{State: capability.StateUnavailable, Detail: "disabled by config"}
-	}
-	if d.client == nil || !d.client.Available() {
-		return capability.Info{State: capability.StateUnavailable, Detail: "daemon unreachable"}
-	}
-
-	meta := map[string]any{}
-	if status := d.client.CollectStatus(ctx); status != nil {
-		if status.Version != "" {
-			meta["version"] = status.Version
-		}
-		if status.Swarm != nil {
-			meta["swarmActive"] = status.Swarm.Active
-		}
-	}
-	return capability.Info{State: capability.StateEnabled, Meta: meta}
-}
-
-// batteryCap adapts telemetry's build-tag-gated battery probe. Unlike
-// dockerCap, there's no config flag — battery presence is purely a runtime
-// fact, but batterySupported (see telemetry.BatterySupported) now lets it
+// batteryCap adapts telemetry's build-tag-gated battery probe. There's no
+// config flag — battery presence is purely a runtime fact, but batterySupported (see telemetry.BatterySupported) now lets it
 // distinguish "unsupported platform" from "supported but no battery" instead
 // of both collapsing to the same nil.
 type batteryCap struct{}

@@ -10,25 +10,6 @@ import (
 	"github.com/austinkregel/compute-agent/pkg/capability"
 )
 
-func TestDockerCap_Probe(t *testing.T) {
-	t.Run("disabled by config", func(t *testing.T) {
-		info := dockerCap{enabled: false}.Probe(context.Background())
-		if info.State != capability.StateUnavailable {
-			t.Errorf("state = %q, want unavailable", info.State)
-		}
-	})
-
-	t.Run("enabled but no client (daemon unreachable)", func(t *testing.T) {
-		info := dockerCap{enabled: true, client: nil}.Probe(context.Background())
-		if info.State != capability.StateUnavailable {
-			t.Errorf("state = %q, want unavailable", info.State)
-		}
-		if info.Detail == "" {
-			t.Error("expected a Detail explaining why docker is unavailable")
-		}
-	})
-}
-
 func TestBatteryCap_Name(t *testing.T) {
 	var bc batteryCap
 	if bc.Name() != "battery" {

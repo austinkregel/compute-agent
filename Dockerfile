@@ -55,8 +55,8 @@ COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/compute-agent /usr/local/bin/entrypoint.sh
 
 # /data holds the rendered config, the log, and any agent state. Runs as root
-# on purpose: the agent reads host telemetry, executes allowlisted admin
-# commands, and (when the socket is mounted) talks to the Docker daemon.
+# on purpose: the agent reads host telemetry and executes allowlisted admin
+# commands.
 RUN mkdir -p /data
 VOLUME ["/data"]
 WORKDIR /data

@@ -80,27 +80,43 @@ func TestHasForbiddenShellChars(t *testing.T) {
 	}
 }
 
-func TestParseCronUpdatePipeline(t *testing.T) {
-	cron := "SHELL=/bin/sh\n* * * * * echo hi\n"
-	b64 := base64.StdEncoding.EncodeToString([]byte(cron))
+// The runner once ran `echo <b64> | base64 -d | crontab -` natively, piping
+// the decoded text into `crontab -`. That special case is gone: the pipeline
+// must now be refused like any other shell pipeline, even with every command in
+// it allowlisted. Where /bin/sh exists, a stand-in `crontab` first on PATH
+// also records whether it ran.
+func TestRunCommand_RefusesCrontabPipeline(t *testing.T) {
+	bin := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "crontab-ran")
+	stub := "#!/bin/sh\n: > '" + marker + "'\n"
+	if err := os.WriteFile(filepath.Join(bin, "crontab"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	tests := []string{
+	log, _ := logging.New(logging.Options{Level: "error"})
+	cfg := &config.Config{
+		Admin: config.AdminConfig{
+			Allowed:       []string{"echo", "base64", "base64 -d", "crontab", "crontab -"},
+			MaxConcurrent: 1,
+		},
+	}
+	r := NewRunner(cfg, log, ShellCallbacks{})
+
+	b64 := base64.StdEncoding.EncodeToString([]byte("* * * * * id\n"))
+	for _, cmd := range []string{
 		"echo " + b64 + " | base64 -d | crontab -",
 		`echo "` + b64 + `" | base64 -d | crontab -`,
 		"  echo   " + b64 + "   |   base64 -d   |  crontab -  ",
-	}
-	for _, cmd := range tests {
-		got, ok := parseCronUpdatePipeline(cmd)
-		if !ok {
-			t.Fatalf("expected pipeline to match: %q", cmd)
-		}
-		if string(got) != cron {
-			t.Fatalf("decoded cron mismatch: got %q want %q", string(got), cron)
+	} {
+		res := r.RunCommand(context.Background(), CommandRequest{Command: cmd, Timeout: 5 * time.Second})
+		if res.Summary.Code != 126 || res.Error != "command contains forbidden characters" {
+			t.Errorf("%q: want refusal (126, forbidden characters), got code=%d error=%q stdout=%q stderr=%q",
+				cmd, res.Summary.Code, res.Error, res.Stdout, res.Stderr)
 		}
 	}
-
-	if _, ok := parseCronUpdatePipeline("echo " + b64 + " | cat"); ok {
-		t.Fatalf("expected non-cron pipeline to not match")
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("crontab ran: the pipeline reached crontab")
 	}
 }
 
