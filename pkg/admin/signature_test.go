@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"aead.dev/minisign"
@@ -153,9 +154,8 @@ func TestPermitted_AllowlistStillWorks(t *testing.T) {
 func TestParseTrustedSigners_AcceptsThePinnedReleaseKey(t *testing.T) {
 	// The Crucible release signing key baked into pkg/config defaultConfig().
 	// If this stops parsing, agents silently trust nothing — so guard it.
-	const releaseKey = "RWQ8+JuRPTjMJNiOAp15pQ5QoMbm5UNuK4ynl05hvL1ePrTLsWsPlinx"
 	log, _ := logging.New(logging.Options{Level: "error"})
-	if keys := parseTrustedSigners([]string{releaseKey}, log); len(keys) != 1 {
+	if keys := parseTrustedSigners([]string{config.ReleaseKey}, log); len(keys) != 1 {
 		t.Fatalf("the pinned release public key must parse; got %d keys", len(keys))
 	}
 }
@@ -170,5 +170,58 @@ func TestParseTrustedSigners_SkipsJunkAndPrefix(t *testing.T) {
 	}, log)
 	if len(keys) != 1 {
 		t.Fatalf("expected 1 valid key, got %d", len(keys))
+	}
+}
+
+// revokeKeys makes table the revoked release keys for one test.
+func revokeKeys(t *testing.T, table map[string]string) {
+	t.Helper()
+	old := config.RevokedReleaseKeys
+	config.RevokedReleaseKeys = table
+	t.Cleanup(func() { config.RevokedReleaseKeys = old })
+}
+
+func TestSignedBinary_RevokedKeyIsBlockedEvenWhenListed(t *testing.T) {
+	oldPub, oldPriv, _ := minisign.GenerateKey(rand.Reader)
+	newPub, newPriv, _ := minisign.GenerateKey(rand.Reader)
+	revokeKeys(t, map[string]string{pubText(t, oldPub): pubText(t, newPub)})
+
+	logFile := filepath.Join(t.TempDir(), "agent.log")
+	log, err := logging.New(logging.Options{File: logFile, Level: "info"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(log.Sync)
+	// The config is built here, not loaded, so nothing migrated the list:
+	// the runner itself has to refuse the revoked key.
+	cfg := &config.Config{Admin: config.AdminConfig{
+		Allowed:        unrelatedAllowlist,
+		TrustedSigners: []string{"minisign:" + pubText(t, oldPub), pubText(t, newPub)},
+		MaxConcurrent:  1,
+	}}
+	r := NewRunner(cfg, log, ShellCallbacks{})
+
+	if bin := writeSignedBinary(t, oldPriv, []byte("signed by the revoked key")); r.permitted([]string{bin}) {
+		t.Error("a binary signed by a revoked release key must not be trusted")
+	}
+	if bin := writeSignedBinary(t, newPriv, []byte("signed by its successor")); !r.permitted([]string{bin}) {
+		t.Error("a binary signed by the successor key should still be trusted")
+	}
+	data, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := config.SignerKeyID(oldPub); !strings.Contains(string(data), want) {
+		t.Errorf("log does not name the revoked key %s:\n%s", want, data)
+	}
+}
+
+func TestSignedBinary_RevokedWithoutSuccessorIsBlocked(t *testing.T) {
+	pub, priv, _ := minisign.GenerateKey(rand.Reader)
+	revokeKeys(t, map[string]string{pubText(t, pub): ""})
+	bin := writeSignedBinary(t, priv, []byte("indexer"))
+	r := testRunner(t, []string{pubText(t, pub)}, false)
+	if r.permitted([]string{bin}) {
+		t.Error("a binary signed by a revoked release key must not be trusted")
 	}
 }

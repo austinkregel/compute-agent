@@ -3,10 +3,10 @@ package admin
 import (
 	"os"
 	"path/filepath"
-	"strings"
 
 	"aead.dev/minisign"
 
+	"github.com/austinkregel/compute-agent/pkg/config"
 	"github.com/austinkregel/compute-agent/pkg/logging"
 )
 
@@ -30,16 +30,26 @@ type sigCacheEntry struct {
 
 // parseTrustedSigners decodes config public-key strings (base64, with an optional
 // "minisign:" prefix) into keys, skipping — and logging — malformed entries.
+// A revoked release key (config.RevokedReleaseKeys) is never trusted, whatever
+// the config lists: it is dropped with a warning naming its key ID.
 func parseTrustedSigners(entries []string, log *logging.Logger) []minisign.PublicKey {
 	var keys []minisign.PublicKey
 	for _, entry := range entries {
-		s := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(entry), "minisign:"))
-		if s == "" {
+		pk, ok, err := config.ParseSigner(entry)
+		if err != nil {
+			log.Debug("invalid trusted signer public key; ignoring", "error", err)
 			continue
 		}
-		var pk minisign.PublicKey
-		if err := pk.UnmarshalText([]byte(s)); err != nil {
-			log.Debug("invalid trusted signer public key; ignoring", "error", err)
+		if !ok {
+			continue
+		}
+		_, revoked, err := config.RevokedSigner(pk)
+		if err != nil {
+			log.Error("cannot tell whether a trusted signer was revoked; not trusting it", "keyId", config.SignerKeyID(pk), "error", err)
+			continue
+		}
+		if revoked {
+			log.Warn("trusted signer is a revoked release key; not trusting it", "keyId", config.SignerKeyID(pk))
 			continue
 		}
 		keys = append(keys, pk)
