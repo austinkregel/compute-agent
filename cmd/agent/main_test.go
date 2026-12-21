@@ -3,11 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -78,6 +80,17 @@ func TestHelperProcess_Main(t *testing.T) {
 		newAgent = func(_ string, _ *config.Config, _ config.Migration, _ *logging.Logger) (agentRunner, error) {
 			return fakeAgent{runErr: nil}, nil
 		}
+	case "real_start":
+		// A start as far as Run: the real newAgent builds the agent, and Run
+		// is not entered, so a config the start accepts does not go on to
+		// connect.
+		build := newAgent
+		newAgent = func(cfgPath string, cfg *config.Config, mig config.Migration, log *logging.Logger) (agentRunner, error) {
+			if _, err := build(cfgPath, cfg, mig, log); err != nil {
+				return nil, err
+			}
+			return fakeAgent{runErr: nil}, nil
+		}
 	case "check_config":
 		// --check-config must not get as far as building an agent.
 		newAgent = func(_ string, _ *config.Config, _ config.Migration, _ *logging.Logger) (agentRunner, error) {
@@ -90,7 +103,7 @@ func TestHelperProcess_Main(t *testing.T) {
 		os.Args = []string{"compute-agent", "-version"}
 	case "check_config":
 		os.Args = []string{"compute-agent", "--check-config", "--config", cfgPath}
-	case "invalid_config", "missing_config", "logger_init_failure", "agent_creation_failure", "agent_run_error", "agent_run_canceled", "agent_run_success":
+	case "invalid_config", "missing_config", "logger_init_failure", "agent_creation_failure", "agent_run_error", "agent_run_canceled", "agent_run_success", "real_start":
 		os.Args = []string{"compute-agent", "--config", cfgPath}
 	default:
 		os.Args = []string{"compute-agent"}
@@ -348,10 +361,17 @@ func TestMain_AgentRunSuccess(t *testing.T) {
 // added, and LOG_FILE pointed at logPath so a start would be seen creating it.
 func runCheckConfigHelper(t *testing.T, cfgPath, logPath string, extraEnv ...string) (stdout, stderr string, exitCode int) {
 	t.Helper()
+	return runMainHelper(t, "check_config", cfgPath, logPath, extraEnv...)
+}
+
+// runMainHelper runs main in helper mode against cfgPath, with extraEnv added
+// and LOG_FILE pointed at logPath.
+func runMainHelper(t *testing.T, mode, cfgPath, logPath string, extraEnv ...string) (stdout, stderr string, exitCode int) {
+	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=TestHelperProcess_Main")
 	cmd.Env = append(os.Environ(),
 		"TEST_HELPER_MAIN=1",
-		"TEST_HELPER_MODE=check_config",
+		"TEST_HELPER_MODE="+mode,
 		"TEST_HELPER_CONFIG="+cfgPath,
 		"LOG_FILE="+logPath,
 	)
@@ -367,7 +387,7 @@ func runCheckConfigHelper(t *testing.T, cfgPath, logPath string, extraEnv ...str
 	case errors.As(err, &exitErr):
 		return out.String(), errOut.String(), exitErr.ExitCode()
 	}
-	t.Fatalf("run check-config helper: %v", err)
+	t.Fatalf("run %s helper: %v", mode, err)
 	return "", "", -1
 }
 
@@ -489,5 +509,177 @@ func TestMain_UnmigratableConfigStillRuns(t *testing.T) {
 	}
 	if string(raw) != cfg {
 		t.Error("the read-only config file was changed")
+	}
+}
+
+// installerConfig is the config the installer wrote on fleet machines. It
+// carries admin.requireToken and admin.commandToken, which this release no
+// longer reads, and leaves out keys added since. LOG_FILE, which every helper
+// run sets, overrides its logging.file.
+const installerConfig = `{"clientId":"robin-node","serverUrl":"wss://127.0.0.1:1/","authToken":"robin-test-token-0123456789abcdef0123456789abcdef","statsIntervalSec":60,"heartbeatIntervalSec":20,"updateCheckEnabled":true,"updateCheckIntervalHours":12,"pongTimeoutSec":90,"openHardwareMonitorPort":8085,"connectivity":{"dnsTestHost":"1.1.1.1","tcpTestHost":"1.1.1.1","tcpTestPort":53},"logging":{"file":"agent.log","level":"info"},"shell":{"command":"/bin/bash","args":["-l"]},"admin":{"enableShell":true,"allowedCommands":[],"allowedCwds":[],"maxConcurrent":1,"defaultTimeoutSec":30,"requireToken":true,"commandToken":"","rateLimitMax":0,"rateLimitWindowSec":60},"transport":{"skipTlsVerify":false,"path":"/ws/agent"},"dirBrowse":{"allowedRoots":[],"sshHostKeyPolicy":"known_hosts","smbProfiles":{}}}`
+
+// installerConfigWith returns installerConfig with each dot-path in set given
+// its value (nil removes the key).
+func installerConfigWith(t *testing.T, set map[string]any) []byte {
+	t.Helper()
+	var root map[string]any
+	if err := json.Unmarshal([]byte(installerConfig), &root); err != nil {
+		t.Fatalf("parse installer config: %v", err)
+	}
+	for path, value := range set {
+		keys := strings.Split(path, ".")
+		obj := root
+		for _, k := range keys[:len(keys)-1] {
+			child, ok := obj[k].(map[string]any)
+			if !ok {
+				child = map[string]any{}
+				obj[k] = child
+			}
+			obj = child
+		}
+		obj[keys[len(keys)-1]] = value
+	}
+	raw, err := json.Marshal(root)
+	if err != nil {
+		t.Fatalf("encode config: %v", err)
+	}
+	return raw
+}
+
+// A file in the installer's format carries keys this release no longer reads.
+// A start migrates it, rewriting the file; --check-config must accept it as a
+// start does and leave it, and its directory, exactly as they were.
+func TestCheckConfig_OldFormatFileExitsZeroAndWritesNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		raw         []byte
+		wantRemoved []string
+	}{
+		{"installer config", []byte(installerConfig), []string{"admin.commandToken", "admin.requireToken"}},
+		{"with docker and backup keys", installerConfigWith(t, map[string]any{
+			"docker": map[string]any{"enabled": true, "socketPath": "/var/run/docker.sock"},
+			"backup": map[string]any{"enabled": false, "intervalMinutes": 60},
+		}), []string{"admin.commandToken", "admin.requireToken", "backup", "docker", "docker.enabled"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfgPath := filepath.Join(dir, "agent-config.json")
+			if err := os.WriteFile(cfgPath, tc.raw, 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+
+			stdout, stderr, code := runCheckConfigHelper(t, cfgPath, filepath.Join(dir, "agent.log"))
+
+			if code != 0 {
+				t.Fatalf("exit %d, want 0; stdout %q stderr %q", code, stdout, stderr)
+			}
+			if after, err := os.ReadFile(cfgPath); err != nil || !bytes.Equal(after, tc.raw) {
+				t.Fatalf("config changed by --check-config: err=%v\nbefore %q\nafter  %q", err, tc.raw, after)
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+				t.Fatalf("--check-config left %v in the config dir (err %v), want only the config", entries, err)
+			}
+
+			// The start it vouched for: the same file loads and migrates.
+			t.Setenv("LOG_FILE", filepath.Join(dir, "agent.log"))
+			_, m, err := config.LoadAndMigrate(cfgPath)
+			if err != nil {
+				t.Fatalf("LoadAndMigrate refused the file --check-config accepted: %v", err)
+			}
+			if !m.Rewritten {
+				t.Fatalf("LoadAndMigrate did not migrate the file (err %v); the case does not test a file that needs migrating", m.Err)
+			}
+			for _, key := range tc.wantRemoved {
+				if !slices.Contains(m.Removed, key) {
+					t.Errorf("migration removed %q, want it to include %q", m.Removed, key)
+				}
+			}
+		})
+	}
+}
+
+// realStartRefusal returns the message a start that refused its config gave:
+// stderr for a refusal before the logger exists, else the "startup failed" log
+// line's error, as "startup failed: <error>".
+func realStartRefusal(t *testing.T, stdout, stderr string) string {
+	t.Helper()
+	if msg := strings.TrimSpace(stderr); msg != "" {
+		return msg
+	}
+	for _, line := range strings.Split(stdout, "\n") {
+		var entry struct {
+			Msg   string `json:"msg"`
+			Error string `json:"error"`
+		}
+		if json.Unmarshal([]byte(line), &entry) == nil && entry.Msg == "startup failed" {
+			return "startup failed: " + entry.Error
+		}
+	}
+	t.Fatalf("the start refused the config without saying why; stdout %q stderr %q", stdout, stderr)
+	return ""
+}
+
+// One value each start refusal refuses, in the installer's config. A start and
+// --check-config must both refuse it, with the same message. Values refused by
+// the subsystems themselves (the transport's URL parse, durations that
+// overflow) pass the config loader, so --check-config sees them only by
+// running the subsystems' checks; the others the loader refuses first, as it
+// does on a start.
+func TestCheckConfig_RefusesWhatAStartRefusesWithItsMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  map[string]any
+		env  []string
+		want string
+	}{
+		{"loader: validation", map[string]any{"pongTimeoutSec": 0}, nil, "failed to load config: pongTimeoutSec must be greater than 0"},
+		{"loader: null", map[string]any{"statsIntervalSec": nil}, nil, "failed to load config: statsIntervalSec is null"},
+		{"loader: environment", nil, []string{"STATS_INTERVAL_SEC=soon"}, `failed to load config: environment: STATS_INTERVAL_SEC="soon"`},
+		{"logging level", map[string]any{"logging.level": "verbose"}, nil, `logging.level: "verbose"`},
+		{"allowlist mode", map[string]any{"admin.allowlistMode": "authoritative"}, nil, `admin.allowlistMode: "authoritative"`},
+		{"admin allowlist entry", map[string]any{"admin.allowedCommands": []any{`echo "x`}}, nil, "admin.allowedCommands[0]"},
+		{"admin max concurrent", map[string]any{"admin.maxConcurrent": 0}, nil, "admin.maxConcurrent must be greater than 0"},
+		{"sysalerts max alerts", map[string]any{"alerts.maxAlerts": 0}, nil, "alerts.maxAlerts must be greater than 0"},
+		{"kiosk kind", map[string]any{"kiosk.enabled": true, "kiosk.defaultKind": "slideshow"}, nil, `kiosk.defaultKind: "slideshow"`},
+		{"transport server URL", map[string]any{"serverUrl": "wss://[::1"}, nil, "startup failed: transport: parse server URL:"},
+		{"transport heartbeat overflow", map[string]any{"heartbeatIntervalSec": 9223372037}, nil, "startup failed: transport: heartbeatIntervalSec must be greater than 0, got -"},
+		{"telemetry update interval overflow", map[string]any{"updateCheckIntervalHours": 2562048}, nil, "startup failed: telemetry: updateCheckIntervalHours must be greater than 0, got -"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := installerConfigWith(t, tc.set)
+
+			startDir := t.TempDir()
+			startCfg := filepath.Join(startDir, "agent-config.json")
+			if err := os.WriteFile(startCfg, raw, 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			stdout, stderr, code := runMainHelper(t, "real_start", startCfg, filepath.Join(startDir, "agent.log"), tc.env...)
+			if code == 0 {
+				t.Fatalf("a start accepted the config; the case does not test a refusal. stdout %q", stdout)
+			}
+			want := realStartRefusal(t, stdout, stderr)
+			if !strings.Contains(want, tc.want) {
+				t.Fatalf("a start refused with %q, want a message containing %q", want, tc.want)
+			}
+
+			checkDir := t.TempDir()
+			checkCfg := filepath.Join(checkDir, "agent-config.json")
+			if err := os.WriteFile(checkCfg, raw, 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			_, checkStderr, checkCode := runCheckConfigHelper(t, checkCfg, filepath.Join(checkDir, "agent.log"), tc.env...)
+			if checkCode == 0 {
+				t.Fatalf("--check-config accepted a config a start refuses with %q", want)
+			}
+			if got := strings.TrimSpace(checkStderr); got != want {
+				t.Fatalf("--check-config said %q, a start said %q", got, want)
+			}
+			if after, err := os.ReadFile(checkCfg); err != nil || !bytes.Equal(after, raw) {
+				t.Fatalf("config changed by --check-config: err=%v", err)
+			}
+			if entries, err := os.ReadDir(checkDir); err != nil || len(entries) != 1 {
+				t.Fatalf("--check-config left %v in the config dir (err %v), want only the config", entries, err)
+			}
+		})
 	}
 }

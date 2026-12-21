@@ -76,8 +76,36 @@ type Publisher struct {
 
 // NewPublisher creates a telemetry publisher. cfg is required, and so is
 // every setting the publisher reads from it: a value it cannot use is refused,
-// naming its key, rather than replaced by a default.
+// naming its key, rather than replaced by a default. CheckConfig makes the same
+// refusals without building anything.
 func NewPublisher(cfg *config.Config, log *logging.Logger, emitter transport.Emitter) (*Publisher, error) {
+	p, err := newPublisher(cfg, log, emitter)
+	if err != nil {
+		return nil, err
+	}
+	// Wire up battery debug logging if logger is available
+	if log != nil {
+		batteryDebugLog = func(msg string) {
+			log.Debug(msg)
+		}
+	}
+	// Initial scan (a no-op when scanning is disabled).
+	p.alerts.Scan()
+	return p, nil
+}
+
+// CheckConfig refuses what NewPublisher refuses, with the same error, and does
+// nothing else: it scans no logs and changes no package state.
+func CheckConfig(cfg *config.Config) error {
+	_, err := newPublisher(cfg, nil, nil)
+	return err
+}
+
+// newPublisher reads cfg into a Publisher, refusing any setting it cannot use.
+// It has no side effects: what NewPublisher does beyond it (the first alerts
+// scan, the battery debug hook) is left to NewPublisher, so that CheckConfig
+// can call it.
+func newPublisher(cfg *config.Config, log *logging.Logger, emitter transport.Emitter) (*Publisher, error) {
 	if cfg == nil {
 		return nil, errors.New("telemetry: config is required")
 	}
@@ -101,12 +129,6 @@ func NewPublisher(cfg *config.Config, log *logging.Logger, emitter transport.Emi
 		}
 		p.updates = updates
 	}
-	// Wire up battery debug logging if logger is available
-	if log != nil {
-		batteryDebugLog = func(msg string) {
-			log.Debug(msg)
-		}
-	}
 	// The alerts monitor always exists, so the agent can raise alerts about
 	// itself (SetAlertCondition) at any time. alerts.enabled and
 	// alerts.categories decide what it reports, raised or scanned; it scans
@@ -128,8 +150,6 @@ func NewPublisher(cfg *config.Config, log *logging.Logger, emitter transport.Emi
 		return nil, err
 	}
 	p.alerts = alerts
-	// Initial scan (a no-op when scanning is disabled).
-	p.alerts.Scan()
 	return p, nil
 }
 

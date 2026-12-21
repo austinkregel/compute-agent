@@ -492,3 +492,63 @@ func TestLoad_DoesNotWrite(t *testing.T) {
 		t.Error("Load changed the file")
 	}
 }
+
+// PlanMigration is LoadAndMigrate without the write: --check-config uses it, so
+// it must leave the file as it was, accept and refuse what LoadAndMigrate does
+// with the same error, and plan the migration LoadAndMigrate then makes.
+func TestPlanMigration_WritesNothingAndPlansWhatLoadAndMigrateDoes(t *testing.T) {
+	clearConfigEnv(t)
+	for _, tc := range []struct {
+		name    string
+		content string
+	}{
+		{"removed keys", `{"clientId":"c","serverUrl":"wss://example.com","authToken":"t","admin":{"requireToken":true,"commandToken":""},"docker":{"enabled":true}}`},
+		{"current file", ""},
+		{"refused value", `{"clientId":"c","serverUrl":"wss://example.com","authToken":"t","pongTimeoutSec":0}`},
+		{"refused null", `{"clientId":"c","serverUrl":"wss://example.com","authToken":"t","statsIntervalSec":null}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content := tc.content
+			if content == "" {
+				// A file LoadAndMigrate has already brought up to date.
+				seed := writeConfigFile(t, `{"clientId":"c","serverUrl":"wss://example.com","authToken":"t"}`, 0o600)
+				if _, m, err := LoadAndMigrate(seed); err != nil || !m.Rewritten {
+					t.Fatalf("seed migration: err %v, %+v", err, m)
+				}
+				content = string(mustRead(t, seed))
+			}
+			path := writeConfigFile(t, content, 0o600)
+
+			plan, planErr := PlanMigration(path)
+			if got := string(mustRead(t, path)); got != content {
+				t.Fatalf("PlanMigration changed the file:\nbefore %s\nafter  %s", content, got)
+			}
+			if entries, err := os.ReadDir(filepath.Dir(path)); err != nil || len(entries) != 1 {
+				t.Fatalf("PlanMigration left %v next to the file (err %v)", entries, err)
+			}
+
+			cfg, m, err := LoadAndMigrate(path)
+			if (planErr == nil) != (err == nil) {
+				t.Fatalf("PlanMigration error %v, LoadAndMigrate error %v", planErr, err)
+			}
+			if err != nil {
+				if planErr.Error() != err.Error() {
+					t.Fatalf("PlanMigration said %q, LoadAndMigrate said %q", planErr, err)
+				}
+				return
+			}
+			if plan.Migration.Rewritten || plan.Migration.Err != nil {
+				t.Fatalf("plan reports a write: %+v", plan.Migration)
+			}
+			if !reflect.DeepEqual(plan.Config, cfg) {
+				t.Fatalf("plan config %+v, LoadAndMigrate config %+v", plan.Config, cfg)
+			}
+			if !slices.Equal(plan.Migration.Removed, m.Removed) || !slices.Equal(plan.Migration.Added, m.Added) || !slices.Equal(plan.Migration.Changed, m.Changed) {
+				t.Fatalf("plan %+v, LoadAndMigrate made %+v", plan.Migration, m)
+			}
+			if m.Rewritten != m.Needed() {
+				t.Fatalf("LoadAndMigrate rewrote %v for a migration that needed it %v", m.Rewritten, m.Needed())
+			}
+		})
+	}
+}

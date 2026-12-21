@@ -93,33 +93,65 @@ func main() {
 	}
 }
 
-// runCheckConfig loads the config and reports whether it can be used. It must
-// never write the config file or start anything: a running agent runs a
-// downloaded release this way before installing it (see trySelfUpdate), so
-// whatever this does happens on the machine before the operator has accepted
-// the new release. config.Load is LoadAndMigrate's load without the rewrite.
+// runCheckConfig reports whether a start would accept the config: it makes
+// every refusal runAgent makes before the agent runs, with the same message, in
+// the same order, through the same functions. It must never write the config
+// file or start anything: a running agent runs a downloaded release this way
+// before installing it (see installVerified), so whatever this does happens on
+// the machine before the operator has accepted the new release.
+//
+// What a start finds only by acquiring something is not checked: whether the
+// log file can be created and opened (logging.New), and whatever app.New and
+// Agent.Run find by binding listeners or starting the kiosk.
 func runCheckConfig(cfgPath string) int {
-	if _, err := config.Load(cfgPath); err != nil {
-		fmt.Fprintf(os.Stderr, "failed to load config: %v\n", err)
+	plan, err := loadConfig(cfgPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if err := logging.CheckOptions(loggingOptions(plan.Config)); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to init logger: %v\n", err)
+		return 1
+	}
+	if err := app.CheckConfig(plan.Config); err != nil {
+		fmt.Fprintf(os.Stderr, "startup failed: %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+// loadConfig is the one way both a start and --check-config read the config:
+// it loads and validates it and works out the file's migration, writing
+// nothing. A start then applies the migration; --check-config does not.
+func loadConfig(cfgPath string) (*config.MigrationPlan, error) {
+	plan, err := config.PlanMigration(cfgPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load config: %w", err)
+	}
+	return plan, nil
+}
+
+// loggingOptions is the logger's config, from the agent's.
+func loggingOptions(cfg *config.Config) logging.Options {
+	return logging.Options{
+		File:  cfg.Logging.FilePath,
+		Level: cfg.Logging.Level,
+	}
 }
 
 // runAgent loads (and migrates) config, initializes logging, and runs the agent
 // until ctx is canceled or the agent returns. It returns a process exit code (0
 // on success).
 func runAgent(ctx context.Context, cfgPath string) int {
-	cfg, mig, err := config.LoadAndMigrate(cfgPath)
+	plan, err := loadConfig(cfgPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to load config: %v\n", err)
+		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	cfg := plan.Config
+	mig := plan.Apply()
 
-	log, err := logging.New(logging.Options{
-		File:  cfg.Logging.FilePath,
-		Level: cfg.Logging.Level,
-	})
+	log, err := logging.New(loggingOptions(cfg))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to init logger: %v\n", err)
 		return 1

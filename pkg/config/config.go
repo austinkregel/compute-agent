@@ -292,8 +292,9 @@ func DefaultPath() string {
 }
 
 // Load reads the config file, deep-merges it over the built-in defaults,
-// applies env overrides, and validates the result. It never writes the file;
-// LoadAndMigrate is Load plus bringing the file up to date.
+// applies env overrides, and validates the result. It never writes the file.
+// A start and --check-config do not call it: they use PlanMigration, which is
+// Load plus working out the file's migration (LoadAndMigrate then writes it).
 //
 // Because we unmarshal the user's JSON into a pre-populated struct, any
 // fields absent from the file keep their default values. This prevents

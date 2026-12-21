@@ -412,3 +412,31 @@ func TestRotatingFile_RotateLockedOpenOrCreateFailurePropagates(t *testing.T) {
 		t.Fatalf("expected rotation/openOrCreate error")
 	}
 }
+
+// --check-config calls CheckOptions where a start calls New, so it must accept
+// and refuse each level as New does, with New's error, and create nothing.
+func TestCheckOptions_RefusesWhatNewRefuses(t *testing.T) {
+	for _, level := range []string{"debug", " INFO ", "warn", "warning", "error", "", "verbose", "trace"} {
+		dir := t.TempDir()
+		opts := Options{Level: level, File: filepath.Join(dir, "sub", "agent.log")}
+
+		checkErr := CheckOptions(opts)
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("level %q: CheckOptions left %v in %s (err %v)", level, entries, dir, err)
+		}
+		log, newErr := New(opts)
+		if log != nil {
+			log.Sync()
+		}
+
+		switch {
+		case newErr == nil && checkErr != nil:
+			t.Errorf("level %q: CheckOptions refused (%v) what New accepts", level, checkErr)
+		case newErr != nil && checkErr == nil:
+			t.Errorf("level %q: CheckOptions accepted what New refuses (%v)", level, newErr)
+		case newErr != nil && checkErr.Error() != newErr.Error():
+			t.Errorf("level %q: CheckOptions said %q, New said %q", level, checkErr, newErr)
+		}
+	}
+}

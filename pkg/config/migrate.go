@@ -41,7 +41,8 @@ func (m Migration) Needed() bool {
 // LoadAndMigrate loads the config file as Load does, then brings the file up to
 // date: when it differs in meaning from its values merged over the defaults —
 // keys the agent no longer reads, keys it lacks — it is replaced by that merge.
-// Formatting alone never causes a rewrite.
+// Formatting alone never causes a rewrite. It is PlanMigration followed by
+// MigrationPlan.Apply.
 //
 // What is written is the merge taken before environment overrides and
 // applyPostMerge, so neither an override (AUTH_TOKEN, say) nor a derived value
@@ -52,25 +53,62 @@ func (m Migration) Needed() bool {
 //
 // A failed rewrite is not an error: the returned config is complete, and
 // Migration.Err says why the file could not be changed. The error return is
-// for the same failures Load reports.
+// for the same failures PlanMigration reports.
 func LoadAndMigrate(path string) (*Config, Migration, error) {
-	cfg, file, err := load(path)
+	plan, err := PlanMigration(path)
 	if err != nil {
 		return nil, Migration{}, err
 	}
-	m := Migration{Path: path}
-	if err := diffConfig(file.raw, file.migrated, &m); err != nil {
-		return nil, Migration{}, err
-	}
-	if !m.Needed() {
-		return cfg, m, nil
-	}
-	m.Err = rewrite(path, file.version, file.migrated)
-	m.Rewritten = m.Err == nil
-	return cfg, m, nil
+	return plan.Config, plan.Apply(), nil
 }
 
-// loadedFile is what load read, for LoadAndMigrate.
+// MigrationPlan is a loaded config and what migrating its file would change,
+// worked out without writing anything. It never holds the file's contents
+// where a log line could reach them: only Apply uses them.
+type MigrationPlan struct {
+	// Config is the config a start runs on.
+	Config *Config
+	// Migration names the keys a migration would remove, add and change.
+	// Rewritten is false and Err nil until Apply.
+	Migration Migration
+
+	// version is fileops.Version of the file the plan was made from.
+	version string
+	// migrated is what the file would hold after migration.
+	migrated []byte
+}
+
+// PlanMigration does everything LoadAndMigrate does except write: it reads,
+// merges, applies the environment and validates as Load does, and diffs the
+// file against its migrated form. It accepts and refuses exactly the files
+// LoadAndMigrate does, with the same errors, because LoadAndMigrate is this
+// followed by Apply. --check-config uses it, so it must never write.
+func PlanMigration(path string) (*MigrationPlan, error) {
+	cfg, file, err := load(path)
+	if err != nil {
+		return nil, err
+	}
+	m := Migration{Path: path}
+	if err := diffConfig(file.raw, file.migrated, &m); err != nil {
+		return nil, err
+	}
+	return &MigrationPlan{Config: cfg, Migration: m, version: file.version, migrated: file.migrated}, nil
+}
+
+// Apply rewrites the file when the plan needs it, unless the file changed
+// since it was read, and returns the plan's Migration with Rewritten or Err
+// set accordingly. A plan that needs nothing writes nothing.
+func (p *MigrationPlan) Apply() Migration {
+	m := p.Migration
+	if !m.Needed() {
+		return m
+	}
+	m.Err = rewrite(m.Path, p.version, p.migrated)
+	m.Rewritten = m.Err == nil
+	return m
+}
+
+// loadedFile is what load read, for PlanMigration.
 type loadedFile struct {
 	raw []byte
 	// version is fileops.Version of the file that raw was read from.

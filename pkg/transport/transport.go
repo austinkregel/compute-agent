@@ -616,21 +616,22 @@ var commandCapability = map[string]string{
 	"call_bridge_ice":      "telephony",
 }
 
-// New builds a transport client. Every duration in cfg is required.
-func New(cfg Config, log *logging.Logger, handlers Handlers) (*Client, error) {
+// CheckConfig refuses a Config New cannot use, with the error New returns,
+// and does nothing else: no connection is made.
+func CheckConfig(cfg Config) error {
 	if strings.TrimSpace(cfg.ServerURL) == "" {
-		return nil, errors.New("server URL is required")
+		return errors.New("server URL is required")
 	}
 	if strings.TrimSpace(cfg.ClientID) == "" {
-		return nil, errors.New("client ID is required")
+		return errors.New("client ID is required")
 	}
 	if strings.TrimSpace(cfg.AuthToken) == "" {
-		return nil, errors.New("auth token is required")
+		return errors.New("auth token is required")
 	}
 	// Every setting is required: a value the client cannot use is refused,
 	// naming its config key, rather than replaced by a default.
 	if strings.TrimSpace(cfg.SocketPath) == "" {
-		return nil, errors.New("transport.path must not be empty")
+		return errors.New("transport.path must not be empty")
 	}
 	for _, f := range []struct {
 		key   string
@@ -643,16 +644,25 @@ func New(cfg Config, log *logging.Logger, handlers Handlers) (*Client, error) {
 		{"transport ReconnectMax", cfg.ReconnectMax},
 	} {
 		if f.value <= 0 {
-			return nil, fmt.Errorf("%s must be greater than 0, got %s", f.key, f.value)
+			return fmt.Errorf("%s must be greater than 0, got %s", f.key, f.value)
 		}
 	}
 	if cfg.ReconnectMin > cfg.ReconnectMax {
-		return nil, fmt.Errorf("transport ReconnectMin (%s) must not exceed ReconnectMax (%s)", cfg.ReconnectMin, cfg.ReconnectMax)
+		return fmt.Errorf("transport ReconnectMin (%s) must not exceed ReconnectMax (%s)", cfg.ReconnectMin, cfg.ReconnectMax)
 	}
 
 	// Validate server URL
 	if _, err := url.Parse(cfg.ServerURL); err != nil {
-		return nil, fmt.Errorf("parse server URL: %w", err)
+		return fmt.Errorf("parse server URL: %w", err)
+	}
+	return nil
+}
+
+// New builds a transport client. Every duration in cfg is required. It refuses
+// what CheckConfig refuses.
+func New(cfg Config, log *logging.Logger, handlers Handlers) (*Client, error) {
+	if err := CheckConfig(cfg); err != nil {
+		return nil, err
 	}
 
 	return &Client{

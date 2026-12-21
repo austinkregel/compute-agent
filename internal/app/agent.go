@@ -113,6 +113,12 @@ var newKiosk = kiosk.New
 // New assembles the agent subsystems from config. cfgPath is the path cfg was
 // loaded from.
 func New(cfg *config.Config, cfgPath string, log *logging.Logger) (*Agent, error) {
+	// Refuse what CheckConfig refuses before doing anything, so that a start
+	// and --check-config refuse the same configs with the same errors.
+	if err := CheckConfig(cfg); err != nil {
+		return nil, err
+	}
+
 	agent := &Agent{
 		cfg:         cfg,
 		cfgPath:     cfgPath,
@@ -133,12 +139,6 @@ func New(cfg *config.Config, cfgPath string, log *logging.Logger) (*Agent, error
 		}
 	} else {
 		log.Debug("unable to resolve executable for cleanup", "error", err)
-	}
-
-	// Refuse a trust model handleExecAllowlist could not apply now, at
-	// startup, rather than at the first push from the control plane.
-	if _, _, err := combineAllowlist(cfg.Admin.AllowlistMode, nil, nil); err != nil {
-		return nil, err
 	}
 
 	adminRunner, err := admin.NewRunner(cfg, log.With("component", "admin"), admin.ShellCallbacks{
@@ -242,18 +242,10 @@ func New(cfg *config.Config, cfgPath string, log *logging.Logger) (*Agent, error
 	// direct mode's does.
 	var kioskStartErr error
 	if cfg.Kiosk.Enabled {
-		kioskCfg := kiosk.Config{
-			ListenAddr:    cfg.Kiosk.ListenAddr,
-			Fullscreen:    cfg.Kiosk.Fullscreen,
-			DefaultKind:   cfg.Kiosk.DefaultKind,
-			DefaultLayout: cfg.Kiosk.DefaultLayout,
-		}
-		// A setting the kiosk cannot use stops startup; kiosk.New's other
-		// errors (no kiosk in this build, a missing GUI library) leave the
-		// kiosk off, as below.
-		if err := kioskCfg.Validate(); err != nil {
-			return nil, err
-		}
+		// A setting the kiosk cannot use stopped startup in CheckConfig;
+		// kiosk.New's other errors (no kiosk in this build, a missing GUI
+		// library) leave the kiosk off, as below.
+		kioskCfg := kioskConfig(cfg)
 		// kiosk.New returns kiosk.ErrWebViewUnavailable in a build without
 		// a kiosk.
 		kioskMgr, err := newKiosk(kioskCfg, log.With("component", "kiosk"), agent.handleKioskStatus, ".")
@@ -320,6 +312,52 @@ func New(cfg *config.Config, cfgPath string, log *logging.Logger) (*Agent, error
 	}
 
 	return agent, nil
+}
+
+// CheckConfig refuses every config New refuses, with the error New returns,
+// without acquiring anything: it opens no socket or file, starts no kiosk, and
+// probes no hardware. It calls each subsystem's own check (the one its
+// constructor calls), in the order New builds the subsystems, so the first
+// refusal is the one New would report.
+//
+// What it cannot know without acquiring is not checked here: whether the
+// kiosk can start and whether direct mode is configured well enough to start
+// both leave the agent running without them (see New), and whether their
+// listeners can bind is only found when Run binds them.
+func CheckConfig(cfg *config.Config) error {
+	if cfg == nil {
+		return errors.New("config is required")
+	}
+	// A trust model handleExecAllowlist could not apply is refused at
+	// startup rather than at the first push from the control plane.
+	if _, _, err := combineAllowlist(cfg.Admin.AllowlistMode, nil, nil); err != nil {
+		return err
+	}
+	if err := admin.CheckConfig(cfg); err != nil {
+		return fmt.Errorf("admin: %w", err)
+	}
+	if err := transport.CheckConfig(transportConfig(cfg)); err != nil {
+		return fmt.Errorf("transport: %w", err)
+	}
+	if err := telemetry.CheckConfig(cfg); err != nil {
+		return fmt.Errorf("telemetry: %w", err)
+	}
+	if cfg.Kiosk.Enabled {
+		if err := kioskConfig(cfg).Validate(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// kioskConfig is the kiosk's config, from the agent's.
+func kioskConfig(cfg *config.Config) kiosk.Config {
+	return kiosk.Config{
+		ListenAddr:    cfg.Kiosk.ListenAddr,
+		Fullscreen:    cfg.Kiosk.Fullscreen,
+		DefaultKind:   cfg.Kiosk.DefaultKind,
+		DefaultLayout: cfg.Kiosk.DefaultLayout,
+	}
 }
 
 // transportConfig is the transport client's config, from the agent's. The
