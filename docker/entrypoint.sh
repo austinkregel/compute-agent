@@ -76,11 +76,20 @@ to_int() {
 # set (non-empty, as env_or reads it). These configured a feature the agent no
 # longer has; carrying on would let the operator believe it still applies.
 refuse_removed_env() {
-  local name
+  local name why
   for name in "$@"; do
-    if [ -n "${!name:-}" ]; then
-      die "$name was removed and no longer does anything: the agent has no command token, because every command from the server already carries a signature made with a key derived from AUTH_TOKEN for this connection, which the agent checks before running it. Unset $name."
-    fi
+    [ -n "${!name:-}" ] || continue
+    case "$name" in
+      REQUIRE_COMMAND_TOKEN|COMMAND_TOKEN)
+        why="the agent has no command token, because every command from the server already carries a signature that the agent checks before running it." ;;
+      AGENT_DOCKER_ENABLED|AGENT_DOCKER_SOCKET)
+        why="the agent no longer manages Docker; containers are managed from a terminal session." ;;
+      BACKUP_SOURCE_ROOTS|BACKUP_DEST_ROOTS)
+        why="the agent no longer runs backups." ;;
+      *)
+        die "refuse_removed_env: no reason is recorded for $name" ;;
+    esac
+    die "$name was removed and no longer does anything: $why Unset $name."
   done
 }
 
@@ -94,7 +103,7 @@ json_list_from_csv() {
 }
 
 # render_config — writes $CONFIG_PATH from the CFG_* variables set by a collector.
-# Written with mode 0600 first: it can hold a command token. The shared secret of agents from
+# Written with mode 0600 first. The shared secret of agents from
 # before docs/DEVICE-IDENTITY.md is never written; the agent takes AUTH_TOKEN from the environment.
 render_config() {
   local tmp="${CONFIG_PATH}.tmp"
@@ -283,7 +292,8 @@ case "${1:-}" in
     ;;
 esac
 
-refuse_removed_env REQUIRE_COMMAND_TOKEN COMMAND_TOKEN
+refuse_removed_env REQUIRE_COMMAND_TOKEN COMMAND_TOKEN \
+  AGENT_DOCKER_ENABLED AGENT_DOCKER_SOCKET BACKUP_SOURCE_ROOTS BACKUP_DEST_ROOTS
 
 if [ -n "${AGENT_CONFIG_JSON:-}" ]; then
   log "writing config from AGENT_CONFIG_JSON -> $CONFIG_PATH"
