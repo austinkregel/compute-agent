@@ -491,33 +491,37 @@ func TestCondition_SurvivesMaxAlertsTrim(t *testing.T) {
 	}
 }
 
-// With log scanning off (the default everywhere but Linux) the condition is
-// still reported, in a snapshot whose times are valid.
-func TestCondition_ReportedWhenScanningDisabled(t *testing.T) {
-	m := NewMonitor(MonitorConfig{Enabled: false}, mockLogger{})
-	if got := len(m.Snapshot().Alerts); got != 0 {
-		t.Fatalf("expected no alerts before the condition, got %d", got)
-	}
-	cond := m.SetCondition("error", CategoryConfig, "Config at /x could not be migrated: the file is read-only.")
-	m.Scan() // a no-op while disabled
-
-	snap := m.Snapshot()
-	if len(snap.Alerts) != 1 || snap.Alerts[0] != cond {
-		t.Fatalf("snapshot alerts = %+v, want only the condition", snap.Alerts)
-	}
-	since, err := time.Parse(time.RFC3339, snap.Since)
-	if err != nil {
-		t.Fatalf("since %q: %v", snap.Since, err)
-	}
-	scanned, err := time.Parse(time.RFC3339, snap.LastScanTime)
-	if err != nil {
-		t.Fatalf("lastScanTime %q: %v", snap.LastScanTime, err)
-	}
-	if since.Format(time.RFC3339) != cond.Timestamp {
-		t.Errorf("since = %s, want the condition's time %s", snap.Since, cond.Timestamp)
-	}
-	if time.Since(scanned) > time.Minute {
-		t.Errorf("lastScanTime %s is not current", snap.LastScanTime)
+// A condition obeys the same settings as scanned alerts: with monitoring
+// disabled it is absent, and so it is when the category list leaves out its
+// category. An empty list allows every category, as it does for scanning.
+func TestCondition_ObeysEnabledAndCategories(t *testing.T) {
+	const msg = "Config at /x could not be migrated: the file is read-only."
+	for _, tc := range []struct {
+		name       string
+		enabled    bool
+		categories []string
+		want       bool
+	}{
+		{"disabled", false, nil, false},
+		{"disabled, category listed", false, []string{"config"}, false},
+		{"category excluded", true, []string{"oom", "kernel_panic"}, false},
+		{"all categories", true, nil, true},
+		{"category listed", true, []string{"oom", "config"}, true},
+		{"category listed in other case", true, []string{"CONFIG"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewMonitor(MonitorConfig{Enabled: tc.enabled, Categories: tc.categories}, mockLogger{})
+			cond := m.SetCondition("error", CategoryConfig, msg)
+			for i := 0; i < 3; i++ {
+				snap := m.Snapshot()
+				if got := containsAlert(snap.Alerts, cond); got != tc.want {
+					t.Fatalf("snapshot %d: condition present = %v, want %v (%+v)", i, got, tc.want, snap.Alerts)
+				}
+				if !tc.want && snap.TotalCount != 0 {
+					t.Errorf("snapshot %d: TotalCount = %d, want 0", i, snap.TotalCount)
+				}
+			}
+		})
 	}
 }
 

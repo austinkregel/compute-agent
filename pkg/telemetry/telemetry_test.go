@@ -384,27 +384,47 @@ func (f *failingEmitter) Emit(event string, payload any) error {
 	return context.Canceled
 }
 
-// An alert the agent raises about itself is in every stats sample, also with
-// OS alert scanning turned off (the default everywhere but Linux).
-func TestSetAlertCondition_InEveryStatsSample(t *testing.T) {
-	cfg := &config.Config{StatsIntervalSec: 60, Alerts: config.AlertsConfig{Enabled: false}}
-	log, _ := logging.New(logging.Options{Level: "error"})
-	emitter := &mockEmitter{}
-	pub := NewPublisher(cfg, log, emitter)
+// An alert the agent raises about itself follows alerts.enabled and
+// alerts.categories: absent when monitoring is off or its category is left
+// out, and in every stats sample when allowed.
+func TestSetAlertCondition_ObeysAlertSettings(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		alerts config.AlertsConfig
+		want   bool
+	}{
+		{"disabled", config.AlertsConfig{Enabled: false}, false},
+		{"category excluded", config.AlertsConfig{Enabled: true, Categories: []string{"oom"}}, false},
+		// Listing only config also keeps scanned host alerts out of the sample.
+		{"category allowed", config.AlertsConfig{Enabled: true, Categories: []string{"config"}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{StatsIntervalSec: 60, Alerts: tc.alerts}
+			log, _ := logging.New(logging.Options{Level: "error"})
+			emitter := &mockEmitter{}
+			pub := NewPublisher(cfg, log, emitter)
 
-	pub.EmitNow()
-	if got := sampleAlerts(t, emitter.Events()[0].payload); got != nil {
-		t.Fatalf("expected no alerts before the condition, got %+v", got)
-	}
-
-	want := pub.SetAlertCondition("error", "config", "Config at /x could not be migrated: the file is read-only.")
-	for i := 0; i < 3; i++ {
-		emitter.Clear()
-		pub.EmitNow()
-		alerts := sampleAlerts(t, emitter.Events()[0].payload)
-		if alerts == nil || len(alerts.Alerts) != 1 || alerts.Alerts[0] != want {
-			t.Fatalf("sample %d: alerts = %+v, want only %+v", i, alerts, want)
-		}
+			want := pub.SetAlertCondition("error", "config", "Config at /x could not be migrated: the file is read-only.")
+			for i := 0; i < 3; i++ {
+				emitter.Clear()
+				pub.EmitNow()
+				alerts := sampleAlerts(t, emitter.Events()[0].payload)
+				if !tc.want {
+					// Scanned host alerts of an allowed category may be present.
+					if alerts != nil {
+						for _, a := range alerts.Alerts {
+							if a.Category == "config" {
+								t.Fatalf("sample %d: config alert %+v present", i, a)
+							}
+						}
+					}
+					continue
+				}
+				if alerts == nil || len(alerts.Alerts) != 1 || alerts.Alerts[0] != want {
+					t.Fatalf("sample %d: alerts = %+v, want only %+v", i, alerts, want)
+				}
+			}
+		})
 	}
 }
 

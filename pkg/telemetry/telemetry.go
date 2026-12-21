@@ -88,8 +88,9 @@ func NewPublisher(cfg *config.Config, log *logging.Logger, emitter transport.Emi
 		}
 	}
 	// The alerts monitor always exists, so the agent can raise alerts about
-	// itself (SetAlertCondition). alerts.enabled decides only whether it scans
-	// the system logs, which it does on Linux only.
+	// itself (SetAlertCondition) at any time. alerts.enabled and
+	// alerts.categories decide what it reports, raised or scanned; it scans
+	// the system logs on Linux only.
 	var alertsCfg sysalerts.MonitorConfig
 	if cfg != nil {
 		alertsCfg = sysalerts.MonitorConfig{
@@ -111,8 +112,8 @@ func NewPublisher(cfg *config.Config, log *logging.Logger, emitter transport.Emi
 }
 
 // SetAlertCondition raises an alert about a condition the agent found in
-// itself. It is part of every stats sample from then on; see
-// sysalerts.Monitor.SetCondition.
+// itself. It is part of every stats sample from then on that alerts.enabled
+// and alerts.categories allow; see sysalerts.Monitor.SetCondition.
 func (p *Publisher) SetAlertCondition(severity, category, message string) sysalerts.Alert {
 	return p.alerts.SetCondition(severity, category, message)
 }

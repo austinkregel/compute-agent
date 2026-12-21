@@ -161,7 +161,7 @@ The agent always connects to `transport.path` (default `/ws/agent`), replacing a
 | `logging` | `file`, `level` (`./agent.log`, `info`) |
 | `shell` | `command`, `args`, `idleTimeoutSec` (`/bin/bash -l`, or `cmd.exe /Q` on Windows; `60`), and `login`, `passwordless` for [login terminals](#login-terminals) (`true`, none) |
 | `dirBrowse` | Browse roots and SSH/SMB settings. Empty `allowedRoots` leaves listing unrestricted |
-| `alerts` | Kernel log alerts (enabled on Linux only) |
+| `alerts` | Machine alerts: kernel log events (scanned on Linux only) and the agent's own `config` alert. `enabled` (Linux only by default) and `categories` (empty means all) govern both |
 | `connectivity` | DNS and TCP liveness probes |
 | `openHardwareMonitorPort` | Windows thermal source (`8085`) |
 | `kiosk` | See [Kiosk Mode](#kiosk-mode) |
@@ -213,9 +213,11 @@ raises a machine alert shown on the dashboard's Overview: severity `error`,
 category `config`, source `agent`, with a message such as `Config at
 /data/agent-config.json could not be migrated: the file is read-only. Removed:
 docker, docker.enabled. Missing: kiosk.listenAddr, 12 more.` It names keys only
-and stays within 500 bytes. The alert is in every stats sample until the agent
-restarts, including where kernel log alerts are off (`alerts.enabled`), and the
-next start checks the file again.
+and stays within 500 bytes. It follows the alert settings like any other
+alert: it is reported only while `alerts.enabled` is on (the default on Linux
+only) and `alerts.categories` is empty or lists `config`. Then it is in every
+stats sample until the agent restarts, and the next start checks the file
+again. With alerts off, the error log line is the only report.
 
 ### Direct mode
 
