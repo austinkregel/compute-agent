@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -52,48 +53,128 @@ func TestParseMountPoints_RefusesWhatIsNoMountTable(t *testing.T) {
 	}
 }
 
-func TestWriteInPlace_KeepsTheFileAndCutsItShort(t *testing.T) {
-	path, version := patchFile(t, "old content that is longer than the new one")
-	before, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	saved, err := writeInPlace(path, version, []byte("new"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	check(t, path, "new")
-	after, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !os.SameFile(before, after) {
-		t.Fatal("the file was replaced by another one, want the same file written over")
-	}
-	if saved.Path != path || saved.Size != 3 || saved.Version != versionOf(t, path) {
-		t.Errorf("saved = %+v", saved)
-	}
-}
-
-func TestWriteInPlace_RefusesWhenTheFileWasChanged(t *testing.T) {
+func TestReplace_AtAMountPointRefusesWhenTheFileWasChanged(t *testing.T) {
 	path, version := patchFile(t, "abc")
+	useMountTable(t, path)
 	if err := os.WriteFile(path, []byte("abcd"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := writeInPlace(path, version, []byte("new")); !errors.Is(err, ErrStale) {
+	if _, err := Replace(path, version, []byte("new")); !errors.Is(err, ErrStale) {
 		t.Fatalf("err = %v, want ErrStale", err)
 	}
 	check(t, path, "abcd")
 }
 
-func TestWriteInPlace_DoesNotCreateAFile(t *testing.T) {
+func TestReplace_DoesNotCreateAFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "missing.json")
-	if _, err := writeInPlace(path, "", []byte("new")); !errors.Is(err, os.ErrNotExist) {
+	useMountTable(t, path)
+	if _, err := Replace(path, "", []byte("new")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("err = %v, want not exist", err)
 	}
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the file was created: %v", err)
 	}
+}
+
+// sameFileAfter runs write and fails unless the file at path is still the same file after it.
+func sameFileAfter(t *testing.T, path string, write func()) {
+	t.Helper()
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write()
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) {
+		t.Fatal("a mount point was renamed over, want it written in place")
+	}
+}
+
+// readOnlyDir takes write permission away from the directory path is in, as in a container
+// whose root is read-only and whose one writable file is bind-mounted.
+func readOnlyDir(t *testing.T, path string) {
+	t.Helper()
+	dir := filepath.Dir(path)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+}
+
+// stagingIn makes the temporary directory one of the test's own, and returns it.
+func stagingIn(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	// Unix reads TMPDIR; Windows reads TMP, then TEMP.
+	for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(name, dir)
+	}
+	if got := os.TempDir(); filepath.Clean(got) != filepath.Clean(dir) {
+		t.Fatalf("os.TempDir() = %q after pointing it at %q", got, dir)
+	}
+	return dir
+}
+
+func noneLeftIn(t *testing.T, dir string) {
+	t.Helper()
+	left, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range left {
+		t.Errorf("a staged copy was left behind: %s", e.Name())
+	}
+}
+
+// A patch at a mount point is collected outside the file's directory and copied in.
+func TestPatch_WritesInPlaceAtAMountPoint(t *testing.T) {
+	staging := stagingIn(t)
+	path, version := spacedFile(t, "hello world")
+	useMountTable(t, path)
+	readOnlyDir(t, path)
+	sameFileAfter(t, path, func() {
+		saved, err := send(NewPatchManager(), path, version, []Edit{{Offset: 0, RemoveLen: 5, InsertLen: 3}}, "bye")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if saved.Size != int64(len("bye world")) || saved.Version != versionOf(t, path) {
+			t.Errorf("saved = %+v", saved)
+		}
+	})
+	check(t, path, "bye world")
+	noneLeftIn(t, staging)
+}
+
+// An upload over a mount point is copied into it, and a mode it names is set on the file.
+func TestUpload_WritesInPlaceAtAMountPoint(t *testing.T) {
+	staging := stagingIn(t)
+	path, _ := spacedFile(t, "old content that is longer")
+	useMountTable(t, path)
+	readOnlyDir(t, path)
+	m := NewUploadManager()
+	sameFileAfter(t, path, func() {
+		if _, err := m.StartUpload("u", path, 3, "0600", true, anywhere); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.WriteChunk("u", 0, []byte("new")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.FinishUpload("u", ""); err != nil {
+			t.Fatal(err)
+		}
+	})
+	check(t, path, "new")
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Errorf("mode = %v, want 0600", info.Mode().Perm())
+	}
+	noneLeftIn(t, staging)
 }
 
 // escapeMountPath writes a path the way the kernel does in mountinfo.
@@ -143,19 +224,19 @@ func spacedFile(t *testing.T, content string) (path, version string) {
 	return path, versionOf(t, path)
 }
 
-func TestRewrite_WritesInPlaceAtAMountPoint(t *testing.T) {
+func TestReplace_WritesInPlaceAtAMountPoint(t *testing.T) {
 	path, version := spacedFile(t, "old content that is longer than the new one")
 	useMountTable(t, path)
 	before, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Through a link, which Rewrite follows before it looks the file up.
+	// Through a link, which Replace follows before it looks the file up.
 	link := filepath.Join(t.TempDir(), "link.json")
 	if err := os.Symlink(path, link); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Rewrite(link, version, []byte("new")); err != nil {
+	if _, err := Replace(link, version, []byte("new")); err != nil {
 		t.Fatal(err)
 	}
 	check(t, path, "new")
@@ -168,7 +249,7 @@ func TestRewrite_WritesInPlaceAtAMountPoint(t *testing.T) {
 	}
 }
 
-func TestRewrite_ReplacesWhatIsNoMountPoint(t *testing.T) {
+func TestReplace_RenamesOverWhatIsNoMountPoint(t *testing.T) {
 	path, version := spacedFile(t, "old")
 	// Its directory is a mount point, which a rename within it does not disturb.
 	useMountTable(t, filepath.Dir(path))
@@ -176,7 +257,7 @@ func TestRewrite_ReplacesWhatIsNoMountPoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Rewrite(path, version, []byte("new")); err != nil {
+	if _, err := Replace(path, version, []byte("new")); err != nil {
 		t.Fatal(err)
 	}
 	check(t, path, "new")
@@ -189,23 +270,23 @@ func TestRewrite_ReplacesWhatIsNoMountPoint(t *testing.T) {
 	}
 }
 
-func TestRewrite_FailsWhenTheMountTableCantBeRead(t *testing.T) {
+func TestReplace_FailsWhenTheMountTableCantBeRead(t *testing.T) {
 	path, version := patchFile(t, "old")
 	setMountInfoPath(t, filepath.Join(t.TempDir(), "missing"))
-	if _, err := Rewrite(path, version, []byte("new")); err == nil || !strings.Contains(err.Error(), "mount table") {
+	if _, err := Replace(path, version, []byte("new")); err == nil || !strings.Contains(err.Error(), "mount table") {
 		t.Fatalf("err = %v, want one about the mount table", err)
 	}
 	check(t, path, "old")
 }
 
-func TestRewrite_FailsOnAMalformedMountTable(t *testing.T) {
+func TestReplace_FailsOnAMalformedMountTable(t *testing.T) {
 	path, version := patchFile(t, "old")
 	table := filepath.Join(t.TempDir(), "mountinfo")
 	if err := os.WriteFile(table, []byte("not a mount table\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	setMountInfoPath(t, table)
-	if _, err := Rewrite(path, version, []byte("new")); err == nil {
+	if _, err := Replace(path, version, []byte("new")); err == nil {
 		t.Fatal("no error")
 	}
 	check(t, path, "old")

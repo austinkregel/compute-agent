@@ -262,11 +262,12 @@ func (p *patch) apply(beforeReplace func()) (Saved, error) {
 	return replaceFile(p.path, p.version, p.writeTo, beforeReplace)
 }
 
-// Replace puts data in place of the file at path in one go, the way a patch does: whoever reads
-// the file sees the old or the new one, also after a crash, and the new one keeps the old one's
-// owner, permissions and access control list. A symbolic link is followed to the file it leads
-// to. version is what Version gave for the file when the caller read it; if the file is another
-// one now, nothing is written and the error is ErrStale.
+// Replace puts data in place of the file at path the way a patch does: in one go, so that whoever
+// reads the file sees the old or the new one, also after a crash, and the new one keeps the old
+// one's owner, permissions and access control list; except at a mount point, which is written in
+// place (see stagingDir). A symbolic link is followed to the file it leads to. version is what
+// Version gave for the file when the caller read it; if the file is another one now, nothing is
+// written and the error is ErrStale.
 func Replace(path, version string, data []byte) (Saved, error) {
 	target, err := replaceable(path, func(string) error { return nil })
 	if err != nil {
@@ -281,7 +282,8 @@ func Replace(path, version string, data []byte) (Saved, error) {
 }
 
 // replaceFile replaces the file at path, which must still be at version, by what write puts in a
-// new file next to it. write is given the old file and its size.
+// new file: renamed over it, or, at a mount point, copied into it (see stagingDir). write is given
+// the old file and its size.
 func replaceFile(path, version string, write func(file, old *os.File, size int64) error, beforeReplace func()) (Saved, error) {
 	old, err := os.Open(path)
 	if err != nil {
@@ -299,14 +301,17 @@ func replaceFile(path, version string, write func(file, old *os.File, size int64
 		return Saved{}, ErrStale
 	}
 
-	dir := filepath.Dir(path)
+	dir, mounted, err := stagingDir(path)
+	if err != nil {
+		return Saved{}, err
+	}
 	file, err := os.CreateTemp(dir, ".patch-*")
 	if err != nil {
 		return Saved{}, fmt.Errorf("create the new file: %w", err)
 	}
-	done := false
+	renamed := false
 	defer func() {
-		if !done {
+		if !renamed {
 			file.Close()
 			os.Remove(file.Name())
 		}
@@ -314,14 +319,14 @@ func replaceFile(path, version string, write func(file, old *os.File, size int64
 	if err := write(file, old, info.Size()); err != nil {
 		return Saved{}, err
 	}
-	if err := keepAttributes(file, old, info); err != nil {
-		return Saved{}, err
+	// Written in place, a mount point keeps its own.
+	if !mounted {
+		if err := keepAttributes(file, old, info); err != nil {
+			return Saved{}, err
+		}
 	}
 	if err := file.Sync(); err != nil {
 		return Saved{}, fmt.Errorf("sync: %w", err)
-	}
-	if err := file.Close(); err != nil {
-		return Saved{}, fmt.Errorf("close: %w", err)
 	}
 	if beforeReplace != nil {
 		beforeReplace()
@@ -337,10 +342,19 @@ func replaceFile(path, version string, write func(file, old *os.File, size int64
 	if err := old.Close(); err != nil {
 		return Saved{}, err
 	}
+	if mounted {
+		if err := overwrite(path, file); err != nil {
+			return Saved{}, err
+		}
+		return describe(path)
+	}
+	if err := file.Close(); err != nil {
+		return Saved{}, fmt.Errorf("close: %w", err)
+	}
 	if err := os.Rename(file.Name(), path); err != nil {
 		return Saved{}, fmt.Errorf("replace the file: %w", err)
 	}
-	done = true
+	renamed = true
 	return savedAt(path)
 }
 
