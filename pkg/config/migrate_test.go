@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -115,6 +116,63 @@ func TestLoadAndMigrate_DropsRemovedKeys(t *testing.T) {
 	}
 	if cfg.ClientID != "c" || cfg.AuthToken != "file-token" {
 		t.Errorf("loaded config lost the file's values: %+v", cfg)
+	}
+}
+
+// admin.requireToken and admin.commandToken are gone: the control plane never
+// sent a token on admin_run, and every command already carries the session
+// signature. A file holding them, in any combination, including the one the
+// loader used to refuse (required with no token), loads and is migrated
+// without them. The token's value is a secret: it is in neither the file nor
+// anything the migration reports.
+func TestLoadAndMigrate_DropsCommandTokenSettings(t *testing.T) {
+	const secret = "robin-test-token"
+	for name, tc := range map[string]struct {
+		admin       string
+		wantRemoved []string
+	}{
+		"required, token set":   {`{"requireToken": true, "commandToken": "` + secret + `"}`, []string{"admin.commandToken", "admin.requireToken"}},
+		"required, token empty": {`{"requireToken": true, "commandToken": ""}`, []string{"admin.commandToken", "admin.requireToken"}},
+		"required, no token":    {`{"requireToken": true}`, []string{"admin.requireToken"}},
+		"not required":          {`{"requireToken": false, "commandToken": ""}`, []string{"admin.commandToken", "admin.requireToken"}},
+		"token alone":           {`{"commandToken": "` + secret + `"}`, []string{"admin.commandToken"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clearConfigEnv(t)
+			path := writeConfigFile(t, `{"clientId": "Robin", "serverUrl": "https://example.com", "authToken": "file-token", "admin": `+tc.admin+`}`, 0o600)
+
+			cfg, m, err := LoadAndMigrate(path)
+			if err != nil {
+				t.Fatalf("load: %v", err)
+			}
+			if m.Err != nil || !m.Rewritten {
+				t.Fatalf("expected a rewrite, got Rewritten=%v Err=%v", m.Rewritten, m.Err)
+			}
+			if !reflect.DeepEqual(m.Removed, tc.wantRemoved) {
+				t.Errorf("Removed = %v, want %v", m.Removed, tc.wantRemoved)
+			}
+			file := readJSON(t, path)
+			for _, key := range []string{"admin.requireToken", "admin.commandToken"} {
+				if _, ok := lookup(file, key); ok {
+					t.Errorf("%s is still in the file", key)
+				}
+			}
+			if raw := mustRead(t, path); bytes.Contains(raw, []byte(secret)) {
+				t.Errorf("the migrated file still holds the token:\n%s", raw)
+			}
+			if report := fmt.Sprintf("%+v", m); strings.Contains(report, secret) {
+				t.Errorf("the migration report holds the token: %s", report)
+			}
+			if cfg.ClientID != "Robin" {
+				t.Errorf("loaded config lost the file's values: %+v", cfg)
+			}
+
+			// The file now holds only what this release reads.
+			again, m2, err := LoadAndMigrate(path)
+			if err != nil || m2.Needed() || again.ClientID != "Robin" {
+				t.Errorf("second load: err=%v needed=%v", err, m2.Needed())
+			}
+		})
 	}
 }
 

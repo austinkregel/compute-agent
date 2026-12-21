@@ -3,7 +3,6 @@ package app
 import (
 	"bufio"
 	"context"
-	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -490,7 +489,6 @@ func (a *Agent) emitAgentUpdateResult(repo string, result updateResult) {
 func (a *Agent) handleAdminRun(msg transport.AdminCommand) {
 	reqID := fmt.Sprintf("admin-%d", time.Now().UnixNano())
 	cmdBase, cmdPreview, cmdTruncated := summarizeCommandForLog(msg.Cmd.Command)
-	tokenSummary := summarizeTokenForLog(msg.Token)
 	timeoutSec := msg.Cmd.TimeoutSec
 	if timeoutSec <= 0 {
 		timeoutSec = a.cfg.Admin.DefaultTimeoutSec
@@ -502,32 +500,12 @@ func (a *Agent) handleAdminRun(msg transport.AdminCommand) {
 		"commandTruncated", cmdTruncated,
 		"cwd", strings.TrimSpace(msg.Cmd.Cwd),
 		"timeoutSec", timeoutSec,
-		"token", tokenSummary,
 	)
 
-	if a.cfg.Admin.RequireToken {
-		expected := a.cfg.Admin.CommandToken
-		if expected == "" || subtle.ConstantTimeCompare([]byte(msg.Token), []byte(expected)) != 1 {
-			res := admin.CommandResult{
-				Stderr: "unauthorized",
-				Summary: admin.CommandSummary{
-					Code: 401,
-				},
-				Error: "unauthorized",
-			}
-			if err := a.transport.Emit("admin_result", map[string]any{
-				"token":   msg.Token,
-				"command": msg.Cmd.Command,
-				"result":  res,
-			}); err != nil {
-				a.log.Error("failed to emit admin_result for unauthorized admin_run", "reqId", reqID, "error", err)
-			}
-			a.log.Warn("blocked unauthorized admin_run", "reqId", reqID, "commandBase", cmdBase, "token", tokenSummary)
-			return
-		}
-	}
+	// The command is authenticated by the session signature the transport
+	// verified before dispatching it (pkg/cmdsig); the allowlist and the
+	// runner's limits decide whether it runs.
 	req := admin.CommandRequest{
-		Token:   msg.Token,
 		Command: msg.Cmd.Command,
 		Cwd:     msg.Cmd.Cwd,
 		Timeout: time.Duration(msg.Cmd.TimeoutSec) * time.Second,
@@ -543,7 +521,6 @@ func (a *Agent) handleAdminRun(msg transport.AdminCommand) {
 		"error", res.Error,
 	)
 	payload := map[string]any{
-		"token":   msg.Token,
 		"command": msg.Cmd.Command,
 		"result":  res,
 	}
@@ -1424,18 +1401,6 @@ func (a *Agent) ctxOrBackground() context.Context {
 		return a.ctx
 	}
 	return context.Background()
-}
-
-func summarizeTokenForLog(token string) string {
-	t := strings.TrimSpace(token)
-	if t == "" {
-		return ""
-	}
-	if len(t) <= 10 {
-		return t
-	}
-	// Avoid leaking full tokens into logs; keep enough for correlation.
-	return t[:4] + "…" + t[len(t)-4:]
 }
 
 func summarizeCommandForLog(cmd string) (base string, preview string, truncated bool) {

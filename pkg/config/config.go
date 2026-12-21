@@ -239,12 +239,10 @@ type AdminConfig struct {
 	// If empty, any request specifying a Cwd will be rejected.
 	AllowedCwds []string `json:"allowedCwds"`
 
-	MaxConcurrent      int    `json:"maxConcurrent"`
-	DefaultTimeoutSec  int    `json:"defaultTimeoutSec"`
-	RequireToken       bool   `json:"requireToken"`
-	CommandToken       string `json:"commandToken"`
-	RateLimitMax       int    `json:"rateLimitMax"`
-	RateLimitWindowSec int    `json:"rateLimitWindowSec"`
+	MaxConcurrent      int `json:"maxConcurrent"`
+	DefaultTimeoutSec  int `json:"defaultTimeoutSec"`
+	RateLimitMax       int `json:"rateLimitMax"`
+	RateLimitWindowSec int `json:"rateLimitWindowSec"`
 }
 
 // TransportConfig controls TLS and socket path options.
@@ -413,12 +411,6 @@ func (c *Config) validateValues() error {
 	}
 	if c.Admin.RateLimitMax > 0 && c.Admin.RateLimitWindowSec <= 0 {
 		return fmt.Errorf("admin.rateLimitWindowSec must be greater than 0 while admin.rateLimitMax is set, got %d", c.Admin.RateLimitWindowSec)
-	}
-	// handleAdminRun refuses every admin_run when the token it requires is
-	// empty. It compares the token byte for byte, untrimmed, so only "" is
-	// empty: a token of spaces is one a request can carry.
-	if c.Admin.RequireToken && c.Admin.CommandToken == "" {
-		return errors.New("admin.requireToken is true but admin.commandToken is empty, so every admin_run would be refused as unauthorized; set admin.commandToken, or set admin.requireToken to false")
 	}
 	// An unknown name matches no alert, so the list would hide alerts its
 	// author meant to see. Compared as sysalerts matches the list.

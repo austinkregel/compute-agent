@@ -72,6 +72,18 @@ to_int() {
   esac
 }
 
+# refuse_removed_env NAME... — stops the container when any named variable is
+# set (non-empty, as env_or reads it). These configured a feature the agent no
+# longer has; carrying on would let the operator believe it still applies.
+refuse_removed_env() {
+  local name
+  for name in "$@"; do
+    if [ -n "${!name:-}" ]; then
+      die "$name was removed and no longer does anything: the agent has no command token, because every command from the server already carries a signature made with a key derived from AUTH_TOKEN for this connection, which the agent checks before running it. Unset $name."
+    fi
+  done
+}
+
 # json_list_from_csv "a,b,c" — a JSON array; empty input yields [].
 json_list_from_csv() {
   if [ -z "${1:-}" ]; then
@@ -104,8 +116,6 @@ render_config() {
       --argjson allowedCwds "$CFG_ALLOWED_CWDS" \
       --argjson adminMaxConcurrent "$CFG_ADMIN_MAX_CONCURRENT" \
       --argjson adminDefaultTimeoutSec "$CFG_ADMIN_DEFAULT_TIMEOUT" \
-      --argjson requireToken "$CFG_REQUIRE_TOKEN" \
-      --arg commandToken "$CFG_COMMAND_TOKEN" \
       --argjson enableAlerts "$CFG_ENABLE_ALERTS" \
       --argjson alertsScanIntervalSec "$CFG_ALERTS_SCAN_INTERVAL" \
       --argjson dirBrowseRoots "$CFG_DIRBROWSE_ROOTS" \
@@ -125,8 +135,6 @@ render_config() {
           allowedCwds: $allowedCwds,
           maxConcurrent: $adminMaxConcurrent,
           defaultTimeoutSec: $adminDefaultTimeoutSec,
-          requireToken: $requireToken,
-          commandToken: $commandToken,
           rateLimitMax: 0,
           rateLimitWindowSec: 0
         },
@@ -187,8 +195,6 @@ collect_from_options() {
   CFG_SHELL_IDLE_TIMEOUT=$(opt_or "shell_idle_timeout_sec" "60")
   CFG_ADMIN_MAX_CONCURRENT=$(opt_or "admin_max_concurrent" "1")
   CFG_ADMIN_DEFAULT_TIMEOUT=$(opt_or "admin_default_timeout_sec" "30")
-  CFG_REQUIRE_TOKEN=$(opt_or "require_command_token" "false")
-  CFG_COMMAND_TOKEN=$(opt_or "command_token" "")
   CFG_ENABLE_ALERTS=$(opt_or "enable_alerts" "true")
   CFG_ALERTS_SCAN_INTERVAL=$(opt_or "alerts_scan_interval_sec" "300")
   CFG_ALLOWED_COMMANDS=$(jq -c '.allowed_commands // []' "$OPTIONS_FILE")
@@ -222,8 +228,6 @@ collect_from_env() {
   CFG_SHELL_IDLE_TIMEOUT=$(to_int SHELL_IDLE_TIMEOUT_SEC "$(env_or SHELL_IDLE_TIMEOUT_SEC "60")")
   CFG_ADMIN_MAX_CONCURRENT=$(to_int ADMIN_MAX_CONCURRENT "$(env_or ADMIN_MAX_CONCURRENT "1")")
   CFG_ADMIN_DEFAULT_TIMEOUT=$(to_int ADMIN_DEFAULT_TIMEOUT_SEC "$(env_or ADMIN_DEFAULT_TIMEOUT_SEC "30")")
-  CFG_REQUIRE_TOKEN=$(to_bool REQUIRE_COMMAND_TOKEN "$(env_or REQUIRE_COMMAND_TOKEN "false")")
-  CFG_COMMAND_TOKEN=$(env_or COMMAND_TOKEN "")
   CFG_ENABLE_ALERTS=$(to_bool ENABLE_ALERTS "$(env_or ENABLE_ALERTS "true")")
   CFG_ALERTS_SCAN_INTERVAL=$(to_int ALERTS_SCAN_INTERVAL_SEC "$(env_or ALERTS_SCAN_INTERVAL_SEC "300")")
   CFG_ALLOWED_COMMANDS=$(json_list_from_csv "${ADMIN_ALLOWED_COMMANDS:-}")
@@ -243,6 +247,8 @@ collect_from_env() {
 # ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
+
+refuse_removed_env REQUIRE_COMMAND_TOKEN COMMAND_TOKEN
 
 if [ -n "${AGENT_CONFIG_JSON:-}" ]; then
   log "writing config from AGENT_CONFIG_JSON -> $CONFIG_PATH"

@@ -86,9 +86,13 @@ migration swaps it for its successor (see
 [Release signing key](README.md#release-signing-key)). Set
 `admin.signatureTrustStrict` to disable the mechanism.
 
-**The token check covers `admin_run` only.** `admin.requireToken` and
-`admin.commandToken` gate that one path. `exec_request`, `shell_start`,
-key sync, and file operations rely entirely on command-signature verification.
+**Every command is authenticated by its signature.** `admin_run`,
+`exec_request`, `shell_start`, key sync and file operations all rely on
+command-signature verification: the transport checks each command's session
+signature, sequence number and timestamp (`pkg/cmdsig`) before any handler
+runs. There is no separate per-request token; `admin.requireToken` and
+`admin.commandToken` were removed, since the control plane never sent one, and
+migration drops them from an existing config.
 
 **Interactive shells are not allowlisted.** `admin.enableShell` is the whole gate;
 the command comes from `shell.command`/`shell.args`. Shell access is an
@@ -184,7 +188,6 @@ Privilege- and safety-relevant settings, with defaults:
 | `admin.allowedCwds` | none | **Empty rejects any request naming a cwd** |
 | `admin.maxConcurrent` | `1` | Concurrent commands and shells |
 | `admin.defaultTimeoutSec` | `30` | Per-command timeout |
-| `admin.requireToken` | `false` | Per-request token on `admin_run` only. `true` with an empty `admin.commandToken` stops the agent at start |
 | `admin.rateLimitMax` | `0` | 0 disables rate limiting |
 | `admin.rateLimitWindowSec` | `60` | Window length; must be above 0 while `rateLimitMax` is set |
 | `admin.trustedSigners` | one built-in key | Signature-based allowlist bypass |

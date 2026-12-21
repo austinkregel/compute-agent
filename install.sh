@@ -143,8 +143,6 @@ create_config() {
     "allowedCwds": [],
     "maxConcurrent": 1,
     "defaultTimeoutSec": 30,
-    "requireToken": false,
-    "commandToken": "",
     "rateLimitMax": 0,
     "rateLimitWindowSec": 60
   },

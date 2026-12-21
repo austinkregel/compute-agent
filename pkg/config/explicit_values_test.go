@@ -221,7 +221,6 @@ func TestLoadAndMigrate_KeepsExplicitEmptyValues(t *testing.T) {
 		"admin.allowlistMode":              `""`,
 		"admin.trustedSigners":             `[]`,
 		"admin.allowedCwds":                `[]`,
-		"admin.commandToken":               `""`,
 		"admin.rateLimitMax":               `0`,
 		"admin.rateLimitWindowSec":         `0`,
 		"logging.file":                     `""`,
@@ -291,56 +290,6 @@ func TestLoadAndMigrate_KeepsExplicitEmptyValues(t *testing.T) {
 		if got, ok := lookup(memory, key); !ok || !reflect.DeepEqual(got, want) {
 			t.Errorf("in memory %s = %#v (present %v), want %s", key, got, ok, value)
 		}
-	}
-}
-
-// admin.requireToken with an empty admin.commandToken loaded, and then every
-// admin_run was refused as unauthorized. Now the config is refused, naming
-// both keys, and the file is left as it was.
-func TestLoad_RefusesRequireTokenWithoutAToken(t *testing.T) {
-	for name, admin := range map[string]string{
-		"token absent": `{"requireToken": true}`,
-		"token empty":  `{"requireToken": true, "commandToken": ""}`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			clearConfigEnv(t)
-			path := writeConfigFile(t, identity+`, "admin": `+admin+`}`, 0o600)
-			before := mustRead(t, path)
-			_, m, err := LoadAndMigrate(path)
-			if err == nil || !strings.Contains(err.Error(), "admin.requireToken") || !strings.Contains(err.Error(), "admin.commandToken") {
-				t.Fatalf("err = %v, want one naming admin.requireToken and admin.commandToken", err)
-			}
-			if m.Rewritten || string(mustRead(t, path)) != string(before) {
-				t.Error("a refused config was rewritten")
-			}
-		})
-	}
-}
-
-// handleAdminRun compares the token byte for byte without trimming, so a token
-// of spaces is one a request can match: it is not empty. A token that is not
-// required may be empty.
-func TestLoad_AcceptsATokenWhereOneIsRequired(t *testing.T) {
-	for name, tc := range map[string]struct {
-		admin   string
-		require bool
-		token   string
-	}{
-		"required, set":        {`{"requireToken": true, "commandToken": "robin-token"}`, true, "robin-token"},
-		"required, spaces":     {`{"requireToken": true, "commandToken": "  "}`, true, "  "},
-		"not required, empty":  {`{"requireToken": false, "commandToken": ""}`, false, ""},
-		"not required, absent": {`{}`, false, ""},
-	} {
-		t.Run(name, func(t *testing.T) {
-			clearConfigEnv(t)
-			cfg, err := Load(writeConfigFile(t, identity+`, "admin": `+tc.admin+`}`, 0o600))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if cfg.Admin.RequireToken != tc.require || cfg.Admin.CommandToken != tc.token {
-				t.Errorf("requireToken = %v, commandToken = %q; want %v, %q", cfg.Admin.RequireToken, cfg.Admin.CommandToken, tc.require, tc.token)
-			}
-		})
 	}
 }
 

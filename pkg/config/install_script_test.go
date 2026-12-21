@@ -32,14 +32,16 @@ func TestInstallScriptConfigIsUsable(t *testing.T) {
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := Load(path)
+	cfg, m, err := LoadAndMigrate(path)
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
 	if want := defaultConfig().Transport.Path; cfg.Transport.Path != want {
 		t.Errorf("transport.path = %q, want %q", cfg.Transport.Path, want)
 	}
-	if cfg.Admin.RequireToken && cfg.Admin.CommandToken == "" {
-		t.Error("requireToken with an empty commandToken rejects every admin_run")
+	// A key the agent does not read would be dropped on first start, so the
+	// installer would be writing a setting that never takes effect.
+	if len(m.Removed) != 0 {
+		t.Errorf("install.sh writes keys the agent does not read: %v", m.Removed)
 	}
 }

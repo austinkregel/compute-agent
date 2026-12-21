@@ -182,9 +182,7 @@ command (an unclosed quote, a trailing backslash, or nothing but quotes) or an
 `admin.trustedSigners` entry that is not a public key, each named by its index,
 an `alerts.categories` entry that is not a category the agent knows (named by
 its index, with the list of names; case does not matter, but surrounding space
-does, as when the list is matched against alerts), `admin.requireToken` `true`
-with an empty `admin.commandToken` (every `admin_run` would be refused; a token
-of spaces is a token, since requests are compared with it byte for byte),
+does, as when the list is matched against alerts),
 or `null` for anything but a list or a map (a `null` list
 or map reads as empty). The same applies to the environment overrides below.
 A blank `admin.allowedCommands` entry names no command and is passed over.
@@ -219,7 +217,8 @@ validation like the same value in the file.
 
 On every start the agent compares its config file with the file's values merged
 over the defaults, both read as JSON. When they differ in meaning (keys it no
-longer reads, such as the old `docker` section, or keys the file lacks), it
+longer reads, such as the old `docker` section or `admin.requireToken` and
+`admin.commandToken`, or keys the file lacks), it
 replaces the file with that merge: two-space indented, written to a temporary
 file in the same directory, synced and renamed over the original, keeping its
 owner, permissions and extended attributes (on Windows its access control list;
@@ -534,9 +533,13 @@ still apply on top.
 reads, the entrypoint understands `LOG_LEVEL`, `TRANSPORT_PATH`,
 `MAX_CLOCK_SKEW_SEC`, `ENABLE_SHELL`, `SHELL_IDLE_TIMEOUT_SEC`,
 `ADMIN_ALLOWED_CWDS`, `ADMIN_MAX_CONCURRENT`, `ADMIN_DEFAULT_TIMEOUT_SEC`,
-`REQUIRE_COMMAND_TOKEN`, `COMMAND_TOKEN`, `ENABLE_ALERTS`,
-`ALERTS_SCAN_INTERVAL_SEC` and
+`ENABLE_ALERTS`, `ALERTS_SCAN_INTERVAL_SEC` and
 `DIRBROWSE_ROOTS` (the last is a comma-separated list).
+
+`REQUIRE_COMMAND_TOKEN` and `COMMAND_TOKEN` were removed with the command
+token: every command from the control plane is already authenticated by the
+connection's command signature. The entrypoint stops, naming the variable,
+while either is set to anything but an empty value.
 
 File access defaults deliberately narrow: only `/data`, plus `/host` when the
 host filesystem is mounted there (`-v /:/host:ro`). Widen it explicitly rather
