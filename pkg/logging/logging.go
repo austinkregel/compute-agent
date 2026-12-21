@@ -107,6 +107,14 @@ func (r *rotatingFile) Close() error {
 	return err
 }
 
+// CheckOptions refuses what New refuses without opening anything: an unreadable
+// level. Whether opts.File can be created and opened is known only by doing
+// it, which New does and this does not.
+func CheckOptions(opts Options) error {
+	_, err := parseLevel(opts.Level)
+	return err
+}
+
 // New builds a slog-backed logger writing JSON to stdout and, optionally, to a file.
 func New(opts Options) (*Logger, error) {
 	level, err := parseLevel(opts.Level)
