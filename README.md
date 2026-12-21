@@ -498,6 +498,10 @@ It can also switch the agent between the headless and kiosk variants. The status
 
 ## Updating
 
-A release build checks GitHub for a newer release each time it connects to the control plane, and installs it. Builds with `dev` in the version skip this check. The control plane can also ask an agent to update or to switch variants; its `/github-version-release` webhook, which the release workflow can notify, sends that request to every connected agent.
+A release build checks GitHub for a newer release each time it connects to the control plane, and installs it. Builds with `dev` in the version skip this check. `updateCheckEnabled` does not turn this off: it covers OS update checks only. The control plane can also ask an agent to update or to switch variants; its `/github-version-release` webhook, which the release workflow can notify, sends that request to every connected agent.
 
 Either way the agent downloads the latest release for its platform, checks it against `checksums.txt` when the release has one, swaps the binary and restarts. It needs write access to its own binary and install directory.
+
+Before the swap, the agent copies the new binary next to its own as `<binary>.new` (`<binary>.new.exe` on Windows) and runs it as `<binary>.new --check-config --config <path>`, with the agent's own config path and environment, the ones the new binary would be started with. If that exits non-zero, does not finish within 30 seconds, or cannot be started, the update is refused: the running binary stays in place, the copy is removed, and the agent logs the refusal at error level and reports it to the control plane with error `preflight` and the new binary's stderr (first 4 KiB) as the detail, in an `agent_update_result` (a `variant_switch_result` for a variant switch). A failed update started on connect is reported the same way. Releases from before `--check-config` existed (v0.0.60 and earlier) exit non-zero on the unknown flag, so an agent never installs one of them.
+
+`compute-agent --check-config [--config PATH]` loads the config exactly as a start does, including the environment overrides, then exits 0 if the agent could use it, or 1 with the reason on stderr. It writes nothing and starts nothing.

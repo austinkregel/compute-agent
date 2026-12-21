@@ -28,7 +28,7 @@ func TestBuildDirListResponse_Local_SuccessAndCorrelation(t *testing.T) {
 		Transport: config.TransportConfig{Path: "/socket.io"},
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent, _ := New(cfg, "", log)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -65,7 +65,7 @@ func TestBuildDirListResponse_Local_AllowlistBlocks(t *testing.T) {
 		},
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent, _ := New(cfg, "", log)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -87,7 +87,7 @@ func TestBuildDirListResponse_Remote_RequiresHost(t *testing.T) {
 		Transport: config.TransportConfig{Path: "/socket.io"},
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent, _ := New(cfg, "", log)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

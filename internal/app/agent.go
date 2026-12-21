@@ -74,7 +74,10 @@ func isValidAuthorizedKeyLine(line string) bool {
 
 // Agent wires together the Go subsystems that replace the legacy Node.js agent.
 type Agent struct {
-	cfg       *config.Config
+	cfg *config.Config
+	// cfgPath is the path cfg was loaded from. Self-update has a downloaded
+	// binary check this file with --check-config before installing it.
+	cfgPath   string
 	log       *logging.Logger
 	transport *transport.Client
 	telemetry *telemetry.Publisher
@@ -98,10 +101,12 @@ type Agent struct {
 	execCancels map[string]context.CancelFunc
 }
 
-// New assembles the agent subsystems from config.
-func New(cfg *config.Config, log *logging.Logger) (*Agent, error) {
+// New assembles the agent subsystems from config. cfgPath is the path cfg was
+// loaded from.
+func New(cfg *config.Config, cfgPath string, log *logging.Logger) (*Agent, error) {
 	agent := &Agent{
 		cfg:         cfg,
+		cfgPath:     cfgPath,
 		log:         log,
 		logTail:     map[string]*tailHandle{},
 		uploads:     fileops.NewUploadManager(),
@@ -451,7 +456,25 @@ func (a *Agent) checkForUpdatesOnConnect() {
 	a.log.Info("update available", "current", currentVersion, "latest", latestTag)
 	result := a.trySelfUpdate(ctx, repo, latestTag, "")
 	if !result.OK {
-		a.log.Warn("auto-update failed", "tag", latestTag, "error", result.Error, "detail", result.Detail)
+		a.log.Error("auto-update failed", "tag", latestTag, "error", result.Error, "detail", result.Detail)
+		a.emitAgentUpdateResult(repo, result)
+	}
+}
+
+// emitAgentUpdateResult sends an update outcome to the control plane, which
+// relays it to dashboards. Best effort: a successful unix update has already
+// exec'd the new binary, so this only runs for failures and on windows.
+func (a *Agent) emitAgentUpdateResult(repo string, result updateResult) {
+	if err := a.transport.Emit("agent_update_result", map[string]any{
+		"ok":      result.OK,
+		"repo":    repo,
+		"tag":     result.Tag,
+		"variant": result.Variant,
+		"error":   result.Error,
+		"detail":  result.Detail,
+		"ts":      time.Now().UTC().Format(time.RFC3339Nano),
+	}); err != nil {
+		a.log.Error("failed to emit agent_update_result", "error", err)
 	}
 }
 
@@ -632,16 +655,8 @@ func (a *Agent) handleAgentUpdate(msg transport.UpdateAgentRequest) {
 		a.log.Info("agent update requested", "repo", repo, "tag", tag, "variant", variant)
 		result := a.trySelfUpdate(a.ctxOrBackground(), repo, tag, variant)
 
-		// Best-effort result emit. If we successfully exec() on unix, this won't run.
-		_ = a.transport.Emit("agent_update_result", map[string]any{
-			"ok":      result.OK,
-			"repo":    repo,
-			"tag":     result.Tag,
-			"variant": result.Variant,
-			"error":   result.Error,
-			"detail":  result.Detail,
-			"ts":      time.Now().UTC().Format(time.RFC3339Nano),
-		})
+		// If we successfully exec() on unix, this won't run.
+		a.emitAgentUpdateResult(repo, result)
 	}()
 }
 

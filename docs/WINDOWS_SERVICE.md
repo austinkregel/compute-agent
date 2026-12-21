@@ -43,7 +43,9 @@ compute-agent.exe service uninstall   # stops then removes the service
 
 ## How update-restart works under the service
 
-When the agent self-updates it stages the new binary, then — because it detects
+When the agent self-updates it stages the new binary and has it check the
+agent's config with `--check-config` (a refusal leaves the running binary in
+place; see "Updating" in the README), then — because it detects
 it is running as a service (`svc.IsWindowsService`) — exits with code `10`
 instead of trying to respawn itself. The SCM sees the process terminate and its
 recovery action relaunches the service, which starts the freshly staged binary.

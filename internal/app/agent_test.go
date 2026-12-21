@@ -36,7 +36,7 @@ func TestNew_ValidConfig(t *testing.T) {
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
 
-	agent, err := New(cfg, log)
+	agent, err := New(cfg, "", log)
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
@@ -61,7 +61,7 @@ func TestHandleHello(t *testing.T) {
 		Shell:     config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent, _ := New(cfg, "", log)
 
 	// Should not panic
 	agent.handleHello()
@@ -83,7 +83,7 @@ func TestHandleAdminRun(t *testing.T) {
 		Shell: config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent, _ := New(cfg, "", log)
 
 	msg := transport.AdminCommand{
 		Token: "token-123",
@@ -120,7 +120,7 @@ func TestAdminRun_UnauthenticatedRequest_Blocked(t *testing.T) {
 		Shell: config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent, _ := New(cfg, "", log)
 
 	agent.handleAdminRun(transport.AdminCommand{
 		Token: "invalid",
@@ -157,7 +157,7 @@ func TestAdminRun_AuthenticatedRequest_Allows(t *testing.T) {
 		Shell: config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent, _ := New(cfg, "", log)
 
 	agent.handleAdminRun(transport.AdminCommand{
 		Token: "secret",
@@ -191,7 +191,7 @@ func TestHandleShellStart(t *testing.T) {
 		Shell: config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent, _ := New(cfg, "", log)
 
 	msg := transport.ShellStart{
 		Session: "session-1",
@@ -218,7 +218,7 @@ func TestHandleShellStart_NeverFallsBackFromLogin(t *testing.T) {
 		Shell:     config.ShellConfig{Command: "/bin/sh", Args: []string{"-c", "touch '" + ran + "'"}, Login: false},
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, err := New(cfg, log)
+	agent, err := New(cfg, "", log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +255,7 @@ func TestHandleShellInput(t *testing.T) {
 		Shell: config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent, _ := New(cfg, "", log)
 
 	msg := transport.ShellInput{
 		Session: "unknown-session",
@@ -279,7 +279,7 @@ func TestHandleShellResize(t *testing.T) {
 		Shell: config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent, _ := New(cfg, "", log)
 
 	msg := transport.ShellResize{
 		Session: "unknown-session",
@@ -304,7 +304,7 @@ func TestHandleShellClose(t *testing.T) {
 		Shell: config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent, _ := New(cfg, "", log)
 
 	msg := transport.ShellClose{
 		Session: "unknown-session",
@@ -327,7 +327,7 @@ func TestHandleSyncKeys_ValidUser(t *testing.T) {
 		Shell:     config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent, _ := New(cfg, "", log)
 
 	// We can't easily test the actual GitHub API call, but we can test the handler
 	msg := transport.SyncKeysRequest{
@@ -348,7 +348,7 @@ func TestSyncAuthorizedKeys_InvalidUser(t *testing.T) {
 		Shell:     config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent, _ := New(cfg, "", log)
 
 	// Invalid username (contains invalid characters)
 	_, err := agent.syncAuthorizedKeys("invalid user!")
@@ -367,7 +367,7 @@ func TestSyncAuthorizedKeys_EmptyUser(t *testing.T) {
 		Shell:     config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent, _ := New(cfg, "", log)
 
 	_, err := agent.syncAuthorizedKeys("")
 	if err == nil {
@@ -432,7 +432,7 @@ func TestEmitShellOutput(t *testing.T) {
 		Shell:     config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent, _ := New(cfg, "", log)
 
 	// Should not panic even if transport is not connected
 	agent.emitShellOutput("session-1", []byte("test output"))
@@ -448,7 +448,7 @@ func TestEmitShellClosed(t *testing.T) {
 		Shell:     config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent, _ := New(cfg, "", log)
 
 	// Should not panic even if transport is not connected
 	agent.emitShellClosed("session-1", 0, "exit")
@@ -464,7 +464,7 @@ func TestCtxOrBackground(t *testing.T) {
 		Shell:     config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent, _ := New(cfg, "", log)
 
 	// Before Run(), ctx should be nil, so should return background
 	ctx := agent.ctxOrBackground()
@@ -496,7 +496,7 @@ func TestRun_ContextCancellation(t *testing.T) {
 		Shell:     config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent, _ := New(cfg, "", log)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // Cancel immediately
@@ -681,7 +681,7 @@ func TestHandleCheckUpdates(t *testing.T) {
 		Shell:     config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent, _ := New(cfg, "", log)
 
 	// Should not panic even with nil telemetry
 	agent.telemetry = nil
@@ -705,7 +705,7 @@ func TestHandleDirListRequest(t *testing.T) {
 		DirBrowse: config.DirBrowseConfig{AllowedRoots: []string{tmpDir}},
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent, _ := New(cfg, "", log)
 
 	// Should not panic
 	agent.handleDirListRequest(transport.DirListRequest{
@@ -740,7 +740,7 @@ func TestToTransportDirEntries(t *testing.T) {
 		Transport: config.TransportConfig{Path: "/socket.io"},
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	_, _ = New(cfg, log)
+	_, _ = New(cfg, "", log)
 
 	// Just verify the function exists and doesn't panic
 	// (the actual conversion is straightforward)
@@ -761,7 +761,7 @@ func TestHandleFileOperations(t *testing.T) {
 		Shell:     config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent, _ := New(cfg, "", log)
 
 	// Test file put start
 	agent.handleFilePutStart(transport.FilePutStartRequest{
@@ -814,7 +814,7 @@ func TestHandleFileDelete(t *testing.T) {
 		Shell:     config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent, _ := New(cfg, "", log)
 
 	// Delete the file
 	agent.handleFileDelete(transport.FileDeleteRequest{
@@ -856,7 +856,7 @@ func TestHandleFileChmod(t *testing.T) {
 		Shell:     config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent, _ := New(cfg, "", log)
 
 	// Chmod the file
 	agent.handleFileChmod(transport.FileChmodRequest{

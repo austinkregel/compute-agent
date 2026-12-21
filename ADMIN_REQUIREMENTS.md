@@ -40,7 +40,7 @@ service. Prefer a dedicated account and grant only what a specific feature needs
 | Docker and Swarm | Read/write on the Docker socket — root or the `docker` group | Socket access is effectively root-equivalent on the host |
 | Kernel log alerts | root, `CAP_SYSLOG`, or the `systemd-journal`/`adm` group | `/dev/kmsg` is restricted when `kernel.dmesg_restrict=1`; the `journalctl -k` and `dmesg` fallbacks are restricted the same way |
 | Kiosk as a system service | root, or run as the desktop user | Display autodetection reads another user's `.Xauthority` and scans `/proc/<pid>/environ` for the D-Bus address |
-| Self-update, variant switch | Write access to the install directory and the binary | Writes `<exe>.new` and renames over the running binary |
+| Self-update, variant switch | Write access to the install directory and the binary | Writes `<exe>.new`, runs it with `--check-config` against the agent's config, and only if that passes renames it over the running binary |
 | Direct mode on a port below 1024 | root or `CAP_NET_BIND_SERVICE` | Ordinary bind restriction; there is no default listen address |
 | Login terminals | root | The system's `login` only works as root. It checks the account's password itself |
 | Windows service install | Administrator | `CreateService` and recovery configuration. See [docs/WINDOWS_SERVICE.md](docs/WINDOWS_SERVICE.md) |

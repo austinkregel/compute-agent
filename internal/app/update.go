@@ -82,18 +82,16 @@ func (a *Agent) trySelfUpdate(ctx context.Context, repo string, desiredTag strin
 		return updateResult{OK: false, Tag: tag, Error: "extract", Detail: err.Error()}
 	}
 
-	// Install alongside current executable.
-	installTmp := exePath + ".new"
-	if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(installTmp), ".exe") {
-		installTmp += ".exe"
-	}
-	if err := copyFileAtomic(newBinPath, installTmp, 0o755); err != nil {
-		return updateResult{OK: false, Tag: tag, Error: "stage", Detail: err.Error()}
-	}
-
-	// Swap into place (best-effort on windows).
-	if err := swapExecutable(exePath, installTmp); err != nil {
-		return updateResult{OK: false, Tag: tag, Error: "install", Detail: err.Error()}
+	// The swapped-in binary is started with this process's environment (the
+	// unix exec and the windows console spawn below pass os.Environ()), so the
+	// preflight runs with it too.
+	if res := installVerified(ctx, newBinPath, exePath, a.cfgPath, os.Environ(), preflightTimeout); !res.OK {
+		res.Tag = tag
+		if res.Error == "preflight" {
+			a.log.Error("update refused: the new release cannot use this machine's config",
+				"tag", tag, "config", a.cfgPath, "detail", res.Detail)
+		}
+		return res
 	}
 
 	a.log.Info("agent binary updated; restarting", "path", exePath, "tag", tag)
@@ -156,6 +154,105 @@ func (a *Agent) trySelfUpdate(ctx context.Context, repo string, desiredTag strin
 	time.Sleep(250 * time.Millisecond)
 	os.Exit(0)
 	return updateResult{OK: true, Tag: tag}
+}
+
+// preflightTimeout bounds how long a downloaded binary may take to check the
+// config before the install is refused.
+const preflightTimeout = 30 * time.Second
+
+// preflightStderrLimit bounds how much of a refusing binary's stderr is kept
+// for the update result.
+const preflightStderrLimit = 4096
+
+// installVerified stages newBinPath next to exePath, has the staged copy check
+// cfgPath with --check-config, and only when that exits 0 swaps it into place.
+// On any failure the running executable is left as it was and the staged copy
+// is removed. The staged copy is what runs the check, not newBinPath, because
+// it sits where the agent already runs from: a temp dir may be mounted noexec,
+// which would refuse every update for a reason that has nothing to do with the
+// config.
+func installVerified(ctx context.Context, newBinPath, exePath, cfgPath string, env []string, timeout time.Duration) updateResult {
+	installTmp := exePath + ".new"
+	if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(installTmp), ".exe") {
+		installTmp += ".exe"
+	}
+	if err := copyFileAtomic(newBinPath, installTmp, 0o755); err != nil {
+		return updateResult{OK: false, Error: "stage", Detail: err.Error()}
+	}
+
+	if err := preflightBinary(ctx, installTmp, cfgPath, env, timeout); err != nil {
+		if rmErr := os.Remove(installTmp); rmErr != nil {
+			return updateResult{OK: false, Error: "preflight", Detail: fmt.Sprintf("%v (and removing the staged binary %s failed: %v)", err, installTmp, rmErr)}
+		}
+		return updateResult{OK: false, Error: "preflight", Detail: err.Error()}
+	}
+
+	// Swap into place (best-effort on windows).
+	if err := swapExecutable(exePath, installTmp); err != nil {
+		return updateResult{OK: false, Error: "install", Detail: err.Error()}
+	}
+	return updateResult{OK: true}
+}
+
+// preflightBinary runs binPath --check-config --config cfgPath with env and
+// returns nil only if it exits 0 within timeout. A release older than the
+// flag exits non-zero on the unknown flag, so it is refused too.
+func preflightBinary(ctx context.Context, binPath, cfgPath string, env []string, timeout time.Duration) error {
+	if strings.TrimSpace(cfgPath) == "" {
+		return errors.New("the running agent does not know which config file it was started with, so the new binary cannot be checked against it")
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	stderr := &cappedBuffer{limit: preflightStderrLimit}
+	cmd := exec.CommandContext(ctx, binPath, "--check-config", "--config", cfgPath)
+	cmd.Env = env
+	cmd.Stdout = io.Discard
+	cmd.Stderr = stderr
+	// Do not wait on output pipes held open by anything the binary started.
+	cmd.WaitDelay = time.Second
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start %s --check-config: %w", binPath, err)
+	}
+	err := cmd.Wait()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("%s --check-config did not finish within %v: %w; stderr: %s", binPath, timeout, ctxErr, stderr.String())
+	}
+	if err != nil {
+		return fmt.Errorf("%s --check-config refused config %s (%v): %s", binPath, cfgPath, err, stderr.String())
+	}
+	return nil
+}
+
+// cappedBuffer keeps the first limit bytes written to it and notes whether
+// more were dropped.
+type cappedBuffer struct {
+	buf       strings.Builder
+	limit     int
+	truncated bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	room := c.limit - c.buf.Len()
+	switch {
+	case room <= 0:
+		c.truncated = c.truncated || len(p) > 0
+	case len(p) > room:
+		c.buf.Write(p[:room])
+		c.truncated = true
+	default:
+		c.buf.Write(p)
+	}
+	return len(p), nil
+}
+
+func (c *cappedBuffer) String() string {
+	s := strings.TrimSpace(c.buf.String())
+	if c.truncated {
+		s += fmt.Sprintf(" [stderr cut at %d bytes]", c.limit)
+	}
+	return s
 }
 
 // resolveLatestAsset finds the download URL for the specified variant.
