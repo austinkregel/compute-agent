@@ -141,12 +141,26 @@ func TestLoadAndMigrate_RevokedOnlyKeyLeavesAnEmptyList(t *testing.T) {
 	}
 }
 
+// A signer the runner could not read is refused at load, naming it, and the
+// file is left as written; it used to load and be dropped at run time.
+func TestLoadAndMigrate_RefusesAMalformedSigner(t *testing.T) {
+	clearConfigEnv(t)
+	path := writeConfigFile(t, signersConfig(`["not-a-key"]`), 0o600)
+	before := string(mustRead(t, path))
+	_, m, err := LoadAndMigrate(path)
+	if err == nil || !strings.Contains(err.Error(), "admin.trustedSigners[0]") {
+		t.Fatalf("err = %v, want one naming admin.trustedSigners[0]", err)
+	}
+	if m.Rewritten || string(mustRead(t, path)) != before {
+		t.Error("a refused config was rewritten")
+	}
+}
+
 func TestLoadAndMigrate_LeavesOperatorSignersAlone(t *testing.T) {
 	oldKey, newKey, other := newKey(t), newKey(t), newKey(t)
 	for name, list := range map[string]string{
-		"own key":        `["minisign:` + other + `"]`,
-		"empty":          `[]`,
-		"malformed only": `["not-a-key"]`,
+		"own key": `["minisign:` + other + `"]`,
+		"empty":   `[]`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			clearConfigEnv(t)
