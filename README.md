@@ -196,6 +196,19 @@ owner, permissions and extended attributes (on Windows its access control list;
 the owner becomes the agent's account). A symbolic link is followed to the file
 it points to. Formatting or key order alone never causes a rewrite.
 
+A config file that is itself a mount point, such as one bind-mounted into a
+container as a single file (`-v ./agent-config.json:/data/agent-config.json`),
+cannot be renamed over: the kernel refuses with `EBUSY`. On Linux and Android
+the agent reads `/proc/self/mountinfo` first, and when the file is listed there
+as a mount point it writes it in place instead: it opens the existing file,
+writes the new content from the start, cuts it to the new length and syncs it.
+The file keeps its inode, owner and mode. This write is **not atomic**: a crash
+or power cut part way through can leave the file cut short or mixed, and the
+next start then refuses to load it, naming the parse error, until it is
+restored. If the mount table cannot be read or parsed, the file is not written
+at all and the migration fails with that reason. Other systems always use the
+rename.
+
 What gets written is the file over the defaults only, taken before environment
 overrides and the values the agent derives from other fields (such as
 `LOG_FILE`, or the 60-second `admin.rateLimitWindowSec` default when only
@@ -206,8 +219,8 @@ not change it for this machine.
 
 The keys removed and added are logged by name at info level; values are never
 logged. If the file cannot be replaced (it has no write permission, the agent
-cannot write to its directory or the mount is read-only, it is mounted into a
-container as a single file, or it has other hard links), the agent keeps
+cannot write to its directory or the mount is read-only, it has other hard
+links and is not a mount point, or the mount table cannot be read), the agent keeps
 running on the migrated config in memory, logs the failure at error level, and
 raises a machine alert shown on the dashboard's Overview: severity `error`,
 category `config`, source `agent`, with a message such as `Config at
@@ -420,8 +433,9 @@ A config the entrypoint generated is marked with a sibling `.generated` file, so
 changing an environment variable and restarting re-renders it, while the
 entrypoint never overwrites a config you mounted yourself. The agent still
 [migrates](#config-migration) whichever file it is given; a config mounted as a
-single file (`-v ./agent-config.json:/data/agent-config.json`) cannot be renamed
-over, so the agent raises the config alert instead. Whichever source wins, the agent's
+single file (`-v ./agent-config.json:/data/agent-config.json`) is written in
+place, which needs the mount to be read-write and is not atomic. Mount it `:ro`
+and the agent raises the config alert instead. Whichever source wins, the agent's
 own environment overrides (`SERVER_URL`, `AUTH_TOKEN`, `CLIENT_ID`,
 `STATS_INTERVAL_SEC`, … — see `applyEnvOverrides` in `pkg/config/config.go`)
 still apply on top.

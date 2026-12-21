@@ -47,7 +47,8 @@ func (m Migration) Needed() bool {
 // applyPostMerge, so neither an override (AUTH_TOKEN, say) nor a derived value
 // ever reaches the file. The file is rewritten only once the config has loaded
 // and validated. The replacement is atomic and keeps the file's owner,
-// permissions and access control list (see fileops.Replace).
+// permissions and access control list, except for a file that is itself a
+// mount point, which is written in place (see fileops.Rewrite).
 //
 // A failed rewrite is not an error: the returned config is complete, and
 // Migration.Err says why the file could not be changed. The error return is
@@ -92,18 +93,20 @@ func encodeConfig(cfg Config) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// rewrite replaces the file at path, which must still be at version, by data.
+// rewrite replaces the file at path, which must still be at version, by data,
+// or writes data in place where the file is a mount point.
 func rewrite(path, version string, data []byte) error {
 	info, err := os.Stat(path)
 	if err != nil {
 		return err
 	}
 	// Replacing a file needs only rights to its directory, and root may write
-	// to anything. A file without write permission is left alone either way.
+	// to anything. A file without write permission is left alone either way,
+	// whether it would be replaced or written in place.
 	if info.Mode().Perm()&0o200 == 0 {
 		return errors.New("the file is read-only")
 	}
-	_, err = fileops.Replace(path, version, data)
+	_, err = fileops.Rewrite(path, version, data)
 	return err
 }
 

@@ -117,7 +117,7 @@ running as root.
 | Kiosk layout and content stores | `0600`, in the process working directory |
 | Uploaded files | caller-supplied mode, parent directories `0755` |
 | Updated binaries | `0755` |
-| Its config file, when [migrating](README.md#config-migration) it | the file's own owner, mode and extended attributes (Windows: its access control list), atomic rename |
+| Its config file, when [migrating](README.md#config-migration) it | the file's own owner, mode and extended attributes (Windows: its access control list), atomic rename; a file that is itself a mount point is written in place, which is not atomic |
 
 Installers write the config file. The agent rewrites it only to migrate it:
 dropping keys it no longer reads and adding missing defaults, never values from
