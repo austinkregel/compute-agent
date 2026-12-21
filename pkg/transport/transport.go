@@ -133,8 +133,7 @@ type NotifySubscribers struct {
 
 // AdminCommand mirrors the payload emitted by the control plane.
 type AdminCommand struct {
-	Token string      `json:"token"`
-	Cmd   CommandSpec `json:"cmd"`
+	Cmd CommandSpec `json:"cmd"`
 }
 
 // CommandSpec represents the server-provided command details.

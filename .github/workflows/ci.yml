@@ -67,6 +67,31 @@ jobs:
             --entrypoint /usr/local/bin/entrypoint.sh compute-agent:ci \
             bash -c 'jq -e ".clientId == \"ci-ha\" and (.dirBrowse.allowedRoots | index(\"/homeassistant\"))" /data/agent-config.json'
 
+      # The command token was removed. Neither source renders it, and a
+      # container still setting its variables stops instead of ignoring them.
+      - name: Entrypoint drops the command token and refuses its variables
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -e SERVER_URL=wss://example.invalid/ws/agent \
+            -e AUTH_TOKEN=ci-token \
+            -e CLIENT_ID=ci-agent \
+            --entrypoint /usr/local/bin/entrypoint.sh compute-agent:ci \
+            bash -c 'jq -e ".admin | has(\"requireToken\") or has(\"commandToken\") | not" /data/agent-config.json'
+          docker run --rm -v /tmp/hadata:/data \
+            --entrypoint /usr/local/bin/entrypoint.sh compute-agent:ci \
+            bash -c 'jq -e ".admin | has(\"requireToken\") or has(\"commandToken\") | not" /data/agent-config.json'
+          for var in REQUIRE_COMMAND_TOKEN=true COMMAND_TOKEN=ci-command-token; do
+            if docker run --rm \
+                -e SERVER_URL=wss://example.invalid/ws/agent \
+                -e AUTH_TOKEN=ci-token \
+                -e "$var" \
+                --entrypoint /usr/local/bin/entrypoint.sh compute-agent:ci true; then
+              echo "::error::entrypoint accepted the removed ${var%%=*}"
+              exit 1
+            fi
+          done
+
       - name: Agent rejects a run with no configuration
         run: |
           if docker run --rm compute-agent:ci; then

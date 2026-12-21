@@ -111,6 +111,74 @@ func TestLogConfigMigration_NamesKeysNotValues(t *testing.T) {
 	}
 }
 
+// admin.commandToken was a secret. A file still holding it after the setting
+// was removed loads; migration drops both keys, and what the agent logs, and
+// the alert it raises when the file cannot be rewritten, name the keys only.
+func TestConfigMigration_DropsCommandTokenWithoutRevealingIt(t *testing.T) {
+	const secret = "robin-test-token"
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+	}{
+		{"rewritten", 0o600},
+		{"not rewritten", 0o400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AUTH_TOKEN", "")
+			t.Setenv("LOG_FILE", "")
+			path := filepath.Join(t.TempDir(), "agent-config.json")
+			content := `{"clientId": "Robin", "serverUrl": "https://example.com", "authToken": "robin-auth-token",
+				"admin": {"requireToken": true, "commandToken": "` + secret + `"}}`
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+
+			_, m, err := config.LoadAndMigrate(path)
+			if err != nil {
+				t.Fatalf("a file holding the removed keys must load: %v", err)
+			}
+			if !contains(m.Removed, "admin.commandToken") || !contains(m.Removed, "admin.requireToken") {
+				t.Errorf("removed = %v, want admin.commandToken and admin.requireToken", m.Removed)
+			}
+
+			log, logPath := fileLogger(t)
+			LogConfigMigration(log, m)
+			log.Sync()
+			logged, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(logged), "admin.commandToken") {
+				t.Errorf("the log does not name the removed key:\n%s", logged)
+			}
+			if strings.Contains(string(logged), secret) {
+				t.Errorf("the log holds the command token:\n%s", logged)
+			}
+
+			file, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.mode == 0o600 {
+				if !m.Rewritten || strings.Contains(string(file), "requireToken") || strings.Contains(string(file), "commandToken") {
+					t.Errorf("Rewritten = %v; the file still holds the removed keys:\n%s", m.Rewritten, file)
+				}
+				return
+			}
+			if m.Err == nil || string(file) != content {
+				t.Fatalf("Err = %v; a read-only file must be left as it was", m.Err)
+			}
+			alert := configMigrationAlertMessage(m, sysalerts.DefaultConfig().MaxMessageLen)
+			if !strings.Contains(alert, "admin.commandToken") || strings.Contains(alert, secret) {
+				t.Errorf("alert = %q, want the key named and the token absent", alert)
+			}
+		})
+	}
+}
+
 func TestLogConfigMigration_SilentWhenNothingToDo(t *testing.T) {
 	log, logPath := fileLogger(t)
 	LogConfigMigration(log, config.Migration{Path: "/x"})

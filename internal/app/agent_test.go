@@ -78,7 +78,6 @@ func TestHandleAdminRun(t *testing.T) {
 	agent := mustNewAgent(t, cfg, log)
 
 	msg := transport.AdminCommand{
-		Token: "token-123",
 		Cmd: transport.CommandSpec{
 			Command:    "echo test",
 			TimeoutSec: 5,
@@ -87,76 +86,6 @@ func TestHandleAdminRun(t *testing.T) {
 
 	// Handler should not panic
 	agent.handleAdminRun(msg)
-}
-
-func TestAdminRun_UnauthenticatedRequest_Blocked(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell command test not portable to windows")
-	}
-	tmpdir := t.TempDir()
-	target := filepath.Join(tmpdir, "pwned")
-
-	cfg := testutil.Config(t)
-	cfg.ClientID = "test-client"
-	cfg.ServerURL = "https://example.com"
-	cfg.AuthToken = "test-token"
-	cfg.Transport.Path = "/socket.io"
-	cfg.Admin.EnableShell = false
-	cfg.Admin.Allowed = []string{"touch"}
-	cfg.Admin.MaxConcurrent = 1
-	cfg.Admin.RequireToken = true
-	cfg.Admin.CommandToken = "secret"
-	cfg.Shell.Command = "/bin/bash"
-	cfg.Shell.Args = []string{"-l"}
-	log, _ := logging.New(logging.Options{Level: "error"})
-	agent := mustNewAgent(t, cfg, log)
-
-	agent.handleAdminRun(transport.AdminCommand{
-		Token: "invalid",
-		Cmd: transport.CommandSpec{
-			Command:    "touch " + target,
-			TimeoutSec: 5,
-		},
-	})
-
-	if _, err := os.Stat(target); err == nil {
-		t.Fatalf("expected unauthenticated admin_run to be blocked (file created: %s)", target)
-	}
-}
-
-func TestAdminRun_AuthenticatedRequest_Allows(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell command test not portable to windows")
-	}
-	tmpdir := t.TempDir()
-	target := filepath.Join(tmpdir, "ok")
-
-	cfg := testutil.Config(t)
-	cfg.ClientID = "test-client"
-	cfg.ServerURL = "https://example.com"
-	cfg.AuthToken = "test-token"
-	cfg.Transport.Path = "/socket.io"
-	cfg.Admin.EnableShell = false
-	cfg.Admin.Allowed = []string{"touch"}
-	cfg.Admin.MaxConcurrent = 1
-	cfg.Admin.RequireToken = true
-	cfg.Admin.CommandToken = "secret"
-	cfg.Shell.Command = "/bin/bash"
-	cfg.Shell.Args = []string{"-l"}
-	log, _ := logging.New(logging.Options{Level: "error"})
-	agent := mustNewAgent(t, cfg, log)
-
-	agent.handleAdminRun(transport.AdminCommand{
-		Token: "secret",
-		Cmd: transport.CommandSpec{
-			Command:    "touch " + target,
-			TimeoutSec: 5,
-		},
-	})
-
-	if _, err := os.Stat(target); err != nil {
-		t.Fatalf("expected authenticated admin_run to be allowed, stat error: %v", err)
-	}
 }
 
 // admin_run once applied `echo <b64> | base64 -d | crontab -` by piping the
@@ -529,30 +458,6 @@ func TestRun_ContextCancellation(t *testing.T) {
 	err := agent.Run(ctx)
 	if err == nil {
 		t.Error("expected error from cancelled context")
-	}
-}
-
-func TestSummarizeTokenForLog(t *testing.T) {
-	tests := []struct {
-		name  string
-		token string
-		want  string
-	}{
-		{"empty", "", ""},
-		{"whitespace only", "   ", ""},
-		{"short token", "abc", "abc"},
-		{"exactly 10 chars", "1234567890", "1234567890"},
-		{"long token", "abcdefghijklmnop", "abcd…mnop"},
-		{"very long token", "this-is-a-very-long-token-for-testing", "this…ting"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := summarizeTokenForLog(tt.token)
-			if got != tt.want {
-				t.Errorf("summarizeTokenForLog(%q) = %q, want %q", tt.token, got, tt.want)
-			}
-		})
 	}
 }
 

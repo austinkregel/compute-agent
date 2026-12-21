@@ -61,7 +61,6 @@ type ShellCallbacks struct {
 
 // CommandRequest represents a server-issued admin command.
 type CommandRequest struct {
-	Token   string
 	Command string
 	Timeout time.Duration
 	Cwd     string
