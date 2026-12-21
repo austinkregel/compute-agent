@@ -112,6 +112,11 @@ func newPublisher(cfg *config.Config, log *logging.Logger, emitter transport.Emi
 	if cfg.StatsIntervalSec <= 0 {
 		return nil, fmt.Errorf("statsIntervalSec must be greater than 0, got %d", cfg.StatsIntervalSec)
 	}
+	// Run ticks every statsIntervalSec. A value too large for a time.Duration
+	// wraps to one the ticker panics on, after the agent has started.
+	if interval := statsInterval(cfg); interval <= 0 {
+		return nil, fmt.Errorf("statsIntervalSec must be greater than 0, got %s", interval)
+	}
 	if cfg.Alerts.ScanIntervalSec <= 0 {
 		return nil, fmt.Errorf("alerts.scanIntervalSec must be greater than 0, got %d", cfg.Alerts.ScanIntervalSec)
 	}
@@ -151,6 +156,11 @@ func newPublisher(cfg *config.Config, log *logging.Logger, emitter transport.Emi
 	}
 	p.alerts = alerts
 	return p, nil
+}
+
+// statsInterval is how often Run emits a sample.
+func statsInterval(cfg *config.Config) time.Duration {
+	return time.Duration(cfg.StatsIntervalSec) * time.Second
 }
 
 // SetAlertCondition raises an alert about a condition the agent found in
@@ -201,8 +211,7 @@ func CollectThermalSample() ([]ThermalSensor, error) {
 // Run blocks, emitting stats until context cancellation.
 func (p *Publisher) Run(ctx context.Context) error {
 	intervalSec := p.cfg.StatsIntervalSec
-	interval := time.Duration(intervalSec) * time.Second
-	ticker := time.NewTicker(interval)
+	ticker := time.NewTicker(statsInterval(p.cfg))
 	defer ticker.Stop()
 
 	p.log.Info("telemetry loop starting", "intervalSec", intervalSec)

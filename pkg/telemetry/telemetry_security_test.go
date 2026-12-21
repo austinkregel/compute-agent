@@ -47,6 +47,9 @@ func TestNewPublisher_RefusesValuesItCannotUse(t *testing.T) {
 	}{
 		{"zero stats interval", func(c *config.Config) { c.StatsIntervalSec = 0 }, "statsIntervalSec must be greater than 0, got 0"},
 		{"negative stats interval", func(c *config.Config) { c.StatsIntervalSec = -1 }, "statsIntervalSec must be greater than 0, got -1"},
+		// Positive in seconds, negative once a time.Duration: Run's ticker
+		// panicked on it after the agent had started.
+		{"stats interval overflowing a duration", func(c *config.Config) { c.StatsIntervalSec = 9223372037 }, "statsIntervalSec must be greater than 0, got -"},
 		{"zero alert scan interval", func(c *config.Config) { c.Alerts.ScanIntervalSec = 0 }, "alerts.scanIntervalSec must be greater than 0, got 0"},
 		{"zero update interval", func(c *config.Config) { c.UpdateCheckIntervalHours = 0 }, "updateCheckIntervalHours must be greater than 0"},
 		{"unset update checks", func(c *config.Config) { c.UpdateCheckEnabled = nil }, "updateCheckEnabled must be set"},
@@ -63,6 +66,11 @@ func TestNewPublisher_RefusesValuesItCannotUse(t *testing.T) {
 			}
 			if pub != nil {
 				t.Fatal("NewPublisher returned a publisher along with the error")
+			}
+			// --check-config refuses through CheckConfig what a start
+			// refuses through NewPublisher.
+			if checkErr := CheckConfig(cfg); checkErr == nil || checkErr.Error() != err.Error() {
+				t.Fatalf("CheckConfig error = %v, NewPublisher error = %v; want the same", checkErr, err)
 			}
 		})
 	}

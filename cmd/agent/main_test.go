@@ -643,6 +643,7 @@ func TestCheckConfig_RefusesWhatAStartRefusesWithItsMessage(t *testing.T) {
 		{"kiosk kind", map[string]any{"kiosk.enabled": true, "kiosk.defaultKind": "slideshow"}, nil, `kiosk.defaultKind: "slideshow"`},
 		{"transport server URL", map[string]any{"serverUrl": "wss://[::1"}, nil, "startup failed: transport: parse server URL:"},
 		{"transport heartbeat overflow", map[string]any{"heartbeatIntervalSec": 9223372037}, nil, "startup failed: transport: heartbeatIntervalSec must be greater than 0, got -"},
+		{"telemetry stats interval overflow", map[string]any{"statsIntervalSec": 9223372037}, nil, "startup failed: telemetry: statsIntervalSec must be greater than 0, got -"},
 		{"telemetry update interval overflow", map[string]any{"updateCheckIntervalHours": 2562048}, nil, "startup failed: telemetry: updateCheckIntervalHours must be greater than 0, got -"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

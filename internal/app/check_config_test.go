@@ -34,6 +34,7 @@ func TestCheckConfig_RefusesWhatNewRefusesWithItsError(t *testing.T) {
 		{"transport pong timeout", func(c *config.Config) { c.PongTimeoutSec = 0 }, "transport: pongTimeoutSec must be greater than 0"},
 		{"transport clock skew", func(c *config.Config) { c.Transport.MaxClockSkewSec = 0 }, "transport: transport.maxClockSkewSec must be greater than 0"},
 		{"telemetry stats interval", func(c *config.Config) { c.StatsIntervalSec = 0 }, "telemetry: statsIntervalSec must be greater than 0"},
+		{"telemetry stats interval overflow", func(c *config.Config) { c.StatsIntervalSec = 9223372037 }, "telemetry: statsIntervalSec must be greater than 0, got -"},
 		{"telemetry scan interval", func(c *config.Config) { c.Alerts.ScanIntervalSec = 0 }, "telemetry: alerts.scanIntervalSec must be greater than 0"},
 		{"telemetry OHM port", func(c *config.Config) { c.OpenHardwareMonitorPort = 0 }, "telemetry: openHardwareMonitorPort must be a port number"},
 		{"telemetry update check unset", func(c *config.Config) { c.UpdateCheckEnabled = nil }, "telemetry: updateCheckEnabled must be set"},
