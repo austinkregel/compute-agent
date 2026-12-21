@@ -80,7 +80,11 @@ Two things worth knowing:
 **Signature-based bypass.** If argv[0] is an absolute path to a file with a valid
 adjacent `.minisig` signature from a pinned key, it runs regardless of the
 allowlist. `admin.trustedSigners` holds those keys and ships with one built-in
-default. Set `admin.signatureTrustStrict` to disable the mechanism.
+default, the release key; a list set in the config file, including an empty one,
+replaces it. A key in the compiled-in revocation table is never trusted, and
+migration swaps it for its successor (see
+[Release signing key](README.md#release-signing-key)). Set
+`admin.signatureTrustStrict` to disable the mechanism.
 
 **The token check covers `admin_run` only.** `admin.requireToken` and
 `admin.commandToken` gate that one path. `exec_request`, `shell_start`,

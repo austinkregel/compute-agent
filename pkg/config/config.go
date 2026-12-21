@@ -320,6 +320,13 @@ func load(path string) (*Config, loadedFile, error) {
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return nil, loadedFile{}, fmt.Errorf("parse config: %w", err)
 	}
+	// A revoked release key gives way to its successor, in memory and, by
+	// migration, in the file.
+	signers, _, err := rotateRevokedSigners(cfg.Admin.TrustedSigners)
+	if err != nil {
+		return nil, loadedFile{}, err
+	}
+	cfg.Admin.TrustedSigners = signers
 	// What a migrated file holds: the file over the defaults, taken before
 	// anything from the environment or derived from other fields is applied.
 	migrated, err := encodeConfig(cfg)
@@ -380,11 +387,9 @@ func defaultConfig() Config {
 		Admin: AdminConfig{
 			MaxConcurrent:     1,
 			DefaultTimeoutSec: 30,
-			// The Crucible release signing key: a binary carrying a valid
-			// `<path>.minisig` from this key runs regardless of the command
-			// allowlist (see pkg/admin signature trust). Overridable per host via
-			// the config file's admin.trustedSigners.
-			TrustedSigners: []string{"RWQ8+JuRPTjMJNiOAp15pQ5QoMbm5UNuK4ynl05hvL1ePrTLsWsPlinx"},
+			// The Crucible release signing key (see ReleaseKey). Overridable
+			// per host via the config file's admin.trustedSigners.
+			TrustedSigners: []string{ReleaseKey},
 		},
 		Transport: TransportConfig{
 			Path:            "/ws/agent",

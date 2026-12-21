@@ -232,6 +232,38 @@ only) and `alerts.categories` is empty or lists `config`. Then it is in every
 stats sample until the agent restarts, and the next start checks the file
 again. With alerts off, the error log line is the only report.
 
+### Release signing key
+
+A command whose first word is the absolute path of a binary carrying a valid
+detached `<path>.minisig` from a key in `admin.trustedSigners` runs regardless
+of the command allow list (see [`ADMIN_REQUIREMENTS.md`](ADMIN_REQUIREMENTS.md)). The
+list defaults to one key, the Crucible release key (`ReleaseKey` in
+[`pkg/config/release_keys.go`](pkg/config/release_keys.go)). Setting the list in
+the config file replaces the default: any keys of your own, or `[]` to trust no
+signature at all. `admin.signatureTrustStrict` turns the mechanism off whatever
+the list holds.
+
+`RevokedReleaseKeys` in the same file maps release keys that must no longer be
+trusted to the key that replaced them, or to `""` for none. It ships empty. A
+key in that table is never trusted, even where a config file lists it: the
+agent drops it at start with a warning naming its minisign key ID. Migrating
+the config file also swaps it for its successor (or drops it where there is
+none), reported as a changed `admin.trustedSigners`; a successor already in the
+list is not added twice, and a list holding no revoked key is left exactly as
+written. A successor that was itself revoked later is followed to the newest
+key. An entry in the table that is not a public key, or a loop, stops the
+agent from loading its config.
+
+To rotate the release key:
+
+1. Make the new public key `ReleaseKey`, so agents whose file does not set
+   `admin.trustedSigners` trust it.
+2. Add `"<old key>": "<new key>"` to `RevokedReleaseKeys`, so agents whose file
+   lists the old key stop trusting it and have their file updated. To revoke a
+   key without a replacement, map it to `""`.
+3. Sign releases with the new key only. An agent trusts the new key once it
+   runs a build containing both changes.
+
 ### Direct mode
 
 Direct mode is an optional inbound WSS listener that lets a trusted IDE client reach the agent over a private network, without going through the control plane. It exposes only file and shell operations. It is disabled by default and will not start without all of:
