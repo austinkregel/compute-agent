@@ -20,6 +20,7 @@ import (
 	"nhooyr.io/websocket"
 
 	"github.com/austinkregel/compute-agent/pkg/cmdsig"
+	"github.com/austinkregel/compute-agent/pkg/config"
 	"github.com/austinkregel/compute-agent/pkg/logging"
 )
 
@@ -131,13 +132,8 @@ func TestNew_Validation(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name: "valid config",
-			cfg: Config{
-				ServerURL:  "https://example.com",
-				ClientID:   "test",
-				AuthToken:  "token",
-				SocketPath: "/ws/agent",
-			},
+			name:    "valid config",
+			cfg:     testConfig(t, "https://example.com", "token"),
 			wantErr: false,
 		},
 		{
@@ -166,12 +162,11 @@ func TestNew_Validation(t *testing.T) {
 		},
 		{
 			name: "whitespace server URL",
-			cfg: Config{
-				ServerURL:  "   ",
-				ClientID:   "test",
-				AuthToken:  "token",
-				SocketPath: "/ws/agent",
-			},
+			cfg: func() Config {
+				c := testConfig(t, "https://example.com", "token")
+				c.ServerURL = "   "
+				return c
+			}(),
 			wantErr: true,
 		},
 	}
@@ -186,42 +181,70 @@ func TestNew_Validation(t *testing.T) {
 	}
 }
 
-func TestNew_Defaults(t *testing.T) {
-	cfg := Config{
-		ServerURL: "https://example.com",
-		ClientID:  "test",
-		AuthToken: "token",
+// Each setting was replaced by a default when it was zero (transport.path by
+// "/ws/agent", the backoff by 1s/30s, heartbeatIntervalSec by 20s,
+// pongTimeoutSec by 90s; transport.maxClockSkewSec was left to cmdsig's 5m).
+// Now New refuses it, naming the setting.
+func TestNew_RefusesUnusableSettings(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*Config)
+		want   string
+	}{
+		{"empty socket path", func(c *Config) { c.SocketPath = "" }, "transport.path must not be empty"},
+		{"blank socket path", func(c *Config) { c.SocketPath = "  " }, "transport.path must not be empty"},
+		{"zero reconnect min", func(c *Config) { c.ReconnectMin = 0 }, "ReconnectMin must be greater than 0"},
+		{"zero reconnect max", func(c *Config) { c.ReconnectMax = 0 }, "ReconnectMax must be greater than 0"},
+		{"min above max", func(c *Config) { c.ReconnectMin, c.ReconnectMax = time.Minute, time.Second }, "ReconnectMin (1m0s) must not exceed ReconnectMax (1s)"},
+		{"zero heartbeat", func(c *Config) { c.HeartbeatInterval = 0 }, "heartbeatIntervalSec must be greater than 0, got 0s"},
+		{"negative heartbeat", func(c *Config) { c.HeartbeatInterval = -time.Second }, "heartbeatIntervalSec must be greater than 0, got -1s"},
+		{"zero pong timeout", func(c *Config) { c.PongTimeout = 0 }, "pongTimeoutSec must be greater than 0, got 0s"},
+		{"zero clock skew", func(c *Config) { c.MaxClockSkew = 0 }, "transport.maxClockSkewSec must be greater than 0, got 0s"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig(t, "https://example.com", "token")
+			tc.mutate(&cfg)
+			client, err := New(cfg, nil, Handlers{})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("New() error = %v, want one containing %q", err, tc.want)
+			}
+			if client != nil {
+				t.Fatal("New() returned a client along with the error")
+			}
+		})
 	}
+}
 
-	client, err := New(cfg, nil, Handlers{})
+// The session verifier takes transport.maxClockSkewSec as written: a signed
+// command older than it is refused, one within it is run.
+func TestHelloAck_AppliesTheConfiguredClockSkew(t *testing.T) {
+	cfg := testConfig(t, "https://example.com", "secret")
+	cfg.MaxClockSkew = 2 * time.Second
+	client, err := New(cfg, testLog(t), Handlers{})
 	if err != nil {
-		t.Fatalf("New() error = %v", err)
+		t.Fatal(err)
 	}
-
-	if client.cfg.SocketPath != "/ws/agent" {
-		t.Errorf("expected default socket path '/ws/agent', got %q", client.cfg.SocketPath)
+	nonce, _ := cmdsig.GenerateSessionNonce()
+	ack, _ := json.Marshal(HelloAckPayload{SessionNonce: nonce})
+	client.dispatchMessage(Message{Event: "hello_ack", Data: ack})
+	verifier := client.getVerifier()
+	if verifier == nil {
+		t.Fatal("no verifier after hello_ack")
 	}
-	if client.cfg.ReconnectMin != time.Second {
-		t.Errorf("expected default ReconnectMin 1s, got %v", client.cfg.ReconnectMin)
+	signer := cmdsig.NewSigner(cmdsig.DeriveSessionKey("secret", nonce))
+	stale, _ := signer.Sign("shell_list", map[string]string{"requestId": "r"})
+	stale.Ts -= 10 * time.Second.Milliseconds()
+	if err := verifier.Verify(stale); err != cmdsig.ErrStaleCommand {
+		t.Fatalf("a command 10s old against a 2s clock skew: err = %v, want %v", err, cmdsig.ErrStaleCommand)
 	}
-	if client.cfg.ReconnectMax != 30*time.Second {
-		t.Errorf("expected default ReconnectMax 30s, got %v", client.cfg.ReconnectMax)
-	}
-	if client.cfg.HeartbeatInterval != 20*time.Second {
-		t.Errorf("expected default HeartbeatInterval 20s, got %v", client.cfg.HeartbeatInterval)
-	}
-	if client.cfg.PongTimeout != 90*time.Second {
-		t.Errorf("expected default PongTimeout 90s, got %v", client.cfg.PongTimeout)
+	fresh, _ := signer.Sign("shell_list", map[string]string{"requestId": "r"})
+	if err := verifier.Verify(fresh); err != nil {
+		t.Fatalf("a fresh command was refused: %v", err)
 	}
 }
 
 func TestEmit_NotConnected(t *testing.T) {
-	cfg := Config{
-		ServerURL:  "https://example.com",
-		ClientID:   "test",
-		AuthToken:  "token",
-		SocketPath: "/ws/agent",
-	}
+	cfg := testConfig(t, "https://example.com", "token")
 
 	client, err := New(cfg, nil, Handlers{})
 	if err != nil {
@@ -235,12 +258,7 @@ func TestEmit_NotConnected(t *testing.T) {
 }
 
 func TestRegisterEventHandlers(t *testing.T) {
-	cfg := Config{
-		ServerURL:  "https://example.com",
-		ClientID:   "test",
-		AuthToken:  "token",
-		SocketPath: "/ws/agent",
-	}
+	cfg := testConfig(t, "https://example.com", "token")
 
 	handlers := Handlers{
 		Hello:       func() {},
@@ -285,12 +303,7 @@ func TestRegisterEventHandlers(t *testing.T) {
 }
 
 func TestRegisterEventHandlers_NilHandlers(t *testing.T) {
-	cfg := Config{
-		ServerURL:  "https://example.com",
-		ClientID:   "test",
-		AuthToken:  "token",
-		SocketPath: "/ws/agent",
-	}
+	cfg := testConfig(t, "https://example.com", "token")
 
 	handlers := Handlers{}
 
@@ -463,6 +476,7 @@ func TestNew_CustomTimeouts(t *testing.T) {
 		ReconnectMax:      60 * time.Second,
 		HeartbeatInterval: 30 * time.Second,
 		PongTimeout:       120 * time.Second,
+		MaxClockSkew:      time.Minute,
 	}
 
 	client, err := New(cfg, nil, Handlers{})
@@ -757,12 +771,7 @@ func TestConnectOnce_HelloAck(t *testing.T) {
 	})
 	defer srv.Close()
 
-	cfg := Config{
-		ServerURL:  srv.URL,
-		ClientID:   "test",
-		AuthToken:  "secret",
-		SocketPath: "/ws/agent",
-	}
+	cfg := testConfig(t, srv.URL, "secret")
 
 	client := &Client{
 		cfg: cfg,
@@ -828,12 +837,7 @@ func TestConnectOnce_PingPong(t *testing.T) {
 	})
 	defer srv.Close()
 
-	cfg := Config{
-		ServerURL:  srv.URL,
-		ClientID:   "test",
-		AuthToken:  "secret",
-		SocketPath: "/ws/agent",
-	}
+	cfg := testConfig(t, srv.URL, "secret")
 
 	client := &Client{
 		cfg:      cfg,
@@ -889,12 +893,7 @@ func TestConnectOnce_SignedCommand(t *testing.T) {
 	})
 	defer srv.Close()
 
-	cfg := Config{
-		ServerURL:  srv.URL,
-		ClientID:   "test",
-		AuthToken:  "secret",
-		SocketPath: "/ws/agent",
-	}
+	cfg := testConfig(t, srv.URL, "secret")
 
 	client := &Client{
 		cfg: cfg,
@@ -949,7 +948,7 @@ func TestConnectOnce_TerminalCommands(t *testing.T) {
 
 	var got []any
 	client := &Client{
-		cfg: Config{ServerURL: srv.URL, ClientID: "test", AuthToken: "secret", SocketPath: "/ws/agent"},
+		cfg: testConfig(t, srv.URL, "secret"),
 		log: testLog(t),
 		handlers: Handlers{
 			ShellStart:   func(m ShellStart) { got = append(got, m) },
@@ -997,12 +996,7 @@ func TestConnectOnce_RejectsUnsignedCommand(t *testing.T) {
 
 	adminCalled := false
 
-	cfg := Config{
-		ServerURL:  srv.URL,
-		ClientID:   "test",
-		AuthToken:  "secret",
-		SocketPath: "/ws/agent",
-	}
+	cfg := testConfig(t, srv.URL, "secret")
 
 	client := &Client{
 		cfg: cfg,
@@ -1054,12 +1048,7 @@ func TestEmit_SendsJSONEnvelope(t *testing.T) {
 	})
 	defer srv.Close()
 
-	cfg := Config{
-		ServerURL:  srv.URL,
-		ClientID:   "test",
-		AuthToken:  "secret",
-		SocketPath: "/ws/agent",
-	}
+	cfg := testConfig(t, srv.URL, "secret")
 
 	ready := make(chan struct{}, 1)
 	client := &Client{
@@ -1373,11 +1362,7 @@ func TestMessage_JSONRoundTrip(t *testing.T) {
 }
 
 func TestNew_InvalidServerURL(t *testing.T) {
-	cfg := Config{
-		ServerURL: "://invalid",
-		ClientID:  "test",
-		AuthToken: "token",
-	}
+	cfg := testConfig(t, "://invalid", "token")
 
 	_, err := New(cfg, nil, Handlers{})
 	if err == nil {
@@ -1518,7 +1503,7 @@ func TestSignedFormerDockerEvents_AreNotActedOn(t *testing.T) {
 	var called []string
 	sentinel := make(chan struct{}, 1)
 	client := &Client{
-		cfg: Config{ServerURL: srv.URL, ClientID: "test", AuthToken: "secret", SocketPath: "/ws/agent"},
+		cfg: testConfig(t, srv.URL, "secret"),
 		log: log,
 		handlers: recordAllHandlers(t, func(name string) {
 			calledMu.Lock()
@@ -1581,5 +1566,24 @@ func TestSignedFormerDockerEvents_AreNotActedOn(t *testing.T) {
 		if !unknown[event] {
 			t.Errorf("%s was not logged as an unknown signed command event", event)
 		}
+	}
+}
+
+// testConfig is a Config New accepts: its durations and socket path are those
+// of the agent's default config (config.Defaults), and the backoff is the one
+// the agent runs with.
+func testConfig(t *testing.T, serverURL, authToken string) Config {
+	t.Helper()
+	d := config.Defaults()
+	return Config{
+		ServerURL:         serverURL,
+		ClientID:          "test",
+		AuthToken:         authToken,
+		SocketPath:        d.Transport.Path,
+		ReconnectMin:      time.Second,
+		ReconnectMax:      30 * time.Second,
+		HeartbeatInterval: time.Duration(d.HeartbeatIntervalSec) * time.Second,
+		PongTimeout:       time.Duration(d.PongTimeoutSec) * time.Second,
+		MaxClockSkew:      time.Duration(d.Transport.MaxClockSkewSec) * time.Second,
 	}
 }

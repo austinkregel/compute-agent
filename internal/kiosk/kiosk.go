@@ -7,8 +7,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -171,12 +173,28 @@ type Config struct {
 	ListenAddr string
 	Fullscreen bool
 	// DefaultKind is the content kind a kiosk shows on a cold start, when no
-	// content has been persisted by a previous run: "page" (the default),
-	// "dashboard", or "blank".
+	// content has been persisted by a previous run: one of DefaultKinds
+	// (kiosk.defaultKind). Required.
 	DefaultKind string
-	// DefaultLayout names the page layout used when DefaultKind is "page".
-	// Defaults to DefaultLayoutName.
+	// DefaultLayout names the page layout used when DefaultKind is "page"
+	// (kiosk.defaultLayout). Required.
 	DefaultLayout string
+}
+
+// DefaultKinds are the values Config.DefaultKind takes.
+var DefaultKinds = []string{"page", "dashboard", "blank"}
+
+// Validate refuses a Config the kiosk would otherwise have to guess about,
+// naming the config key: a DefaultKind outside DefaultKinds, or an empty
+// DefaultLayout.
+func (c Config) Validate() error {
+	if !slices.Contains(DefaultKinds, c.DefaultKind) {
+		return fmt.Errorf("kiosk.defaultKind: %q is not one of %q", c.DefaultKind, DefaultKinds)
+	}
+	if strings.TrimSpace(c.DefaultLayout) == "" {
+		return errors.New("kiosk.defaultLayout must not be empty")
+	}
+	return nil
 }
 
 // PageLayout holds the grid dimensions and widget placements for a kiosk page layout.

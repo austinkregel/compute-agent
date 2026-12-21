@@ -146,6 +146,19 @@ func TestHostKeyCallback_PolicyHandling(t *testing.T) {
 	}
 }
 
+// An empty policy was read as known_hosts; now it is refused, naming the key.
+func TestHostKeyCallback_RefusesAnEmptyPolicy(t *testing.T) {
+	for _, policy := range []string{"", "  "} {
+		cb, err := hostKeyCallback(policy)
+		if err == nil || !strings.Contains(err.Error(), "dirBrowse.sshHostKeyPolicy") {
+			t.Fatalf("hostKeyCallback(%q) error = %v, want one naming dirBrowse.sshHostKeyPolicy", policy, err)
+		}
+		if cb != nil {
+			t.Fatalf("hostKeyCallback(%q) returned a callback along with the error", policy)
+		}
+	}
+}
+
 func TestListSMB_EarlyValidationErrors(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

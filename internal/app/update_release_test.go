@@ -46,7 +46,9 @@ func releases(t *testing.T, tag string) (asked func() []string) {
 func updatingAgent(t *testing.T, mode string) *Agent {
 	t.Helper()
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, err := New(&config.Config{ClientID: "box", ServerURL: "https://example.com", AuthToken: "t", Mode: mode}, "agent-config.json", log)
+	cfg := config.Defaults()
+	cfg.ClientID, cfg.ServerURL, cfg.AuthToken, cfg.Mode = "box", "https://example.com", "t", mode
+	agent, err := New(&cfg, "agent-config.json", log)
 	if err != nil {
 		t.Fatal(err)
 	}

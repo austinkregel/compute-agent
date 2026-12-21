@@ -1,6 +1,7 @@
 package logging
 
 import (
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -108,7 +109,10 @@ func (r *rotatingFile) Close() error {
 
 // New builds a slog-backed logger writing JSON to stdout and, optionally, to a file.
 func New(opts Options) (*Logger, error) {
-	level := parseLevel(opts.Level)
+	level, err := parseLevel(opts.Level)
+	if err != nil {
+		return nil, err
+	}
 	writer := io.Writer(os.Stdout)
 	var closer io.Closer
 
@@ -163,15 +167,19 @@ func (l *Logger) With(args ...any) *Logger {
 	return &Logger{core: l.core.With(args...)}
 }
 
-func parseLevel(level string) slog.Level {
+// parseLevel reads logging.level. Case and surrounding space do not matter;
+// any other spelling, empty included, is refused rather than read as info.
+func parseLevel(level string) (slog.Level, error) {
 	switch strings.ToLower(strings.TrimSpace(level)) {
 	case "debug":
-		return slog.LevelDebug
+		return slog.LevelDebug, nil
+	case "info":
+		return slog.LevelInfo, nil
 	case "warn", "warning":
-		return slog.LevelWarn
+		return slog.LevelWarn, nil
 	case "error":
-		return slog.LevelError
+		return slog.LevelError, nil
 	default:
-		return slog.LevelInfo
+		return 0, fmt.Errorf("logging.level: %q is not one of debug, info, warn, warning, error", level)
 	}
 }

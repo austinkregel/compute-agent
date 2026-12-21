@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/austinkregel/compute-agent/pkg/config"
 	"github.com/austinkregel/compute-agent/pkg/logging"
+	"github.com/austinkregel/compute-agent/pkg/testutil"
 )
 
 // fakeReleaseEnv makes this test binary stand in for a downloaded release:
@@ -238,12 +238,7 @@ func TestInstallVerified_StderrIsBounded(t *testing.T) {
 }
 
 func TestNew_KeepsConfigPath(t *testing.T) {
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "test-token",
-		Transport: config.TransportConfig{Path: "/ws/agent"},
-	}
+	cfg := testutil.Config(t)
 	log, _ := logging.New(logging.Options{Level: "error"})
 	path := filepath.Join(t.TempDir(), "agent-config.json")
 

@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -13,6 +14,23 @@ const required = `{"clientId": "c", "serverUrl": "https://example.com", "authTok
 func TestDefaultConfig_PassesValidate(t *testing.T) {
 	if err := withDefaults(Config{ClientID: "c", ServerURL: "https://example.com", AuthToken: "t"}).Validate(); err != nil {
 		t.Fatalf("the defaults do not validate: %v", err)
+	}
+}
+
+// Defaults is what code that builds a config starts from, so it must be what a
+// file holding nothing but the identity loads as.
+func TestDefaults_AreWhatAnEmptyFileLoadsAs(t *testing.T) {
+	clearConfigEnv(t)
+	loaded, err := Load(writeConfigFile(t, minimalConfig, 0o600))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Defaults()
+	want.ClientID, want.ServerURL, want.AuthToken = loaded.ClientID, loaded.ServerURL, loaded.AuthToken
+	// Where the file is, no default can say.
+	want.Path, want.IdentityFile = loaded.Path, filepath.Join(filepath.Dir(loaded.Path), want.IdentityFile)
+	if !reflect.DeepEqual(*loaded, want) {
+		t.Fatalf("Defaults() differs from a loaded file of only the identity:\n got %+v\nwant %+v", want, *loaded)
 	}
 }
 
@@ -71,6 +89,8 @@ func TestLoad_RefusesValuesThatWouldBeReplacedByDefaults(t *testing.T) {
 		"kiosk.listenAddr":                 `"kiosk": {"listenAddr": ""}`,
 		"admin.trustedSigners[0]":          `"admin": {"trustedSigners": ["not-a-key"]}`,
 		"admin.trustedSigners[1]":          `"admin": {"trustedSigners": ["` + ReleaseKey + `", " "]}`,
+		"admin.allowedCommands[2]":         `"admin": {"allowedCommands": ["git status", "", "echo \"unterminated"]}`,
+		"admin.allowedCommands[1]":         `"admin": {"allowedCommands": ["uptime", "\"\""]}`,
 		"alerts.scanIntervalSec":           `"alerts": {"scanIntervalSec": 0}`,
 		"alerts.maxAlerts":                 `"alerts": {"maxAlerts": 0}`,
 		"alerts.lookbackHours":             `"alerts": {"lookbackHours": 0}`,

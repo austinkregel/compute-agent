@@ -158,7 +158,7 @@ func pair(o pairOptions, stdin io.Reader, stderr io.Writer) (*identity.Identity,
 	cfg, err := config.Read(path)
 	fresh := errors.Is(err, os.ErrNotExist)
 	if fresh {
-		cfg, err = config.Defaults(path)
+		cfg, err = config.ReadMissing(path)
 	}
 	if err != nil {
 		return nil, "", local("%v", err)

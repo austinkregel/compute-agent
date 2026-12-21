@@ -11,6 +11,7 @@ import (
 
 	"github.com/austinkregel/compute-agent/pkg/config"
 	"github.com/austinkregel/compute-agent/pkg/logging"
+	"github.com/austinkregel/compute-agent/pkg/testutil"
 	"github.com/austinkregel/compute-agent/pkg/transport"
 )
 
@@ -21,7 +22,10 @@ func TestBuildDirListResponse_Local_SuccessAndSorting(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(tmp, "b.txt"), []byte("b"), 0o644)
 	_ = os.WriteFile(filepath.Join(tmp, "a.txt"), []byte("a"), 0o644)
 
-	a := newTestAgentForDirList(t, &config.Config{ClientID: "cid", DirBrowse: config.DirBrowseConfig{AllowedRoots: []string{tmp}}})
+	cfg := testutil.Config(t)
+	cfg.ClientID = "cid"
+	cfg.DirBrowse.AllowedRoots = []string{tmp}
+	a := newTestAgentForDirList(t, cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
@@ -49,7 +53,9 @@ func TestBuildDirListResponse_Local_SuccessAndSorting(t *testing.T) {
 
 func TestBuildDirListResponse_Local_SaysWhenThereIsMore(t *testing.T) {
 	tmp := t.TempDir()
-	a := newTestAgentForDirList(t, &config.Config{ClientID: "cid"})
+	cfg := testutil.Config(t)
+	cfg.ClientID = "cid"
+	a := newTestAgentForDirList(t, cfg)
 	list := func() transport.DirListResponse {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -78,7 +84,10 @@ func TestBuildDirListResponse_Local_SaysWhenThereIsMore(t *testing.T) {
 func TestBuildDirListResponse_Local_DisallowedRoot(t *testing.T) {
 	tmp := t.TempDir()
 	other := t.TempDir()
-	a := newTestAgentForDirList(t, &config.Config{ClientID: "cid", DirBrowse: config.DirBrowseConfig{AllowedRoots: []string{other}}})
+	cfg := testutil.Config(t)
+	cfg.ClientID = "cid"
+	cfg.DirBrowse.AllowedRoots = []string{other}
+	a := newTestAgentForDirList(t, cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
@@ -89,7 +98,9 @@ func TestBuildDirListResponse_Local_DisallowedRoot(t *testing.T) {
 }
 
 func TestBuildDirListResponse_Local_InvalidPath(t *testing.T) {
-	a := newTestAgentForDirList(t, &config.Config{ClientID: "cid"})
+	cfg := testutil.Config(t)
+	cfg.ClientID = "cid"
+	a := newTestAgentForDirList(t, cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
@@ -100,7 +111,9 @@ func TestBuildDirListResponse_Local_InvalidPath(t *testing.T) {
 }
 
 func TestBuildDirListResponse_Remote_EarlyErrors(t *testing.T) {
-	a := newTestAgentForDirList(t, &config.Config{ClientID: "cid"})
+	cfg := testutil.Config(t)
+	cfg.ClientID = "cid"
+	a := newTestAgentForDirList(t, cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
@@ -127,7 +140,10 @@ func TestBuildDirListResponse_Remote_EarlyErrors(t *testing.T) {
 
 func TestHandleLogTailStartStop_Guardrails(t *testing.T) {
 	// Use empty log path so tailer goroutine exits immediately.
-	a := newTestAgentForDirList(t, &config.Config{ClientID: "cid", Logging: config.LoggingConfig{FilePath: ""}})
+	cfg := testutil.Config(t)
+	cfg.ClientID = "cid"
+	cfg.Logging.FilePath = ""
+	a := newTestAgentForDirList(t, cfg)
 
 	a.handleLogTailStart(transport.LogTailStart{Session: "", Lines: 10})
 	if len(a.logTail) != 0 {
@@ -160,27 +176,7 @@ func newTestAgentForDirList(t *testing.T, cfg *config.Config) *Agent {
 	if err != nil {
 		t.Fatalf("init logger: %v", err)
 	}
-	if cfg.Logging.FilePath == "" {
-		cfg.Logging.FilePath = ""
-	}
-	if cfg.Transport.Path == "" {
-		cfg.Transport.Path = "/socket.io"
-	}
-	if cfg.ServerURL == "" {
-		cfg.ServerURL = "https://example.com"
-	}
-	if cfg.AuthToken == "" {
-		cfg.AuthToken = "token"
-	}
-
-	tr, err := transport.New(transport.Config{
-		ServerURL:     cfg.ServerURL,
-		ClientID:      cfg.ClientID,
-		AuthToken:     cfg.AuthToken,
-		Namespace:     "/agents",
-		SocketPath:    cfg.Transport.Path,
-		SkipTLSVerify: true,
-	}, log, transport.Handlers{})
+	tr, err := transport.New(transportConfig(cfg), log, transport.Handlers{})
 	if err != nil {
 		t.Fatalf("init transport: %v", err)
 	}
