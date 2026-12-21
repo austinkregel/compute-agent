@@ -339,7 +339,9 @@ func load(path string) (*Config, loadedFile, error) {
 	if err != nil {
 		return nil, loadedFile{}, fmt.Errorf("encode config: %w", err)
 	}
-	cfg.applyEnvOverrides()
+	if err := cfg.applyEnvOverrides(); err != nil {
+		return nil, loadedFile{}, fmt.Errorf("environment: %w", err)
+	}
 	cfg.applyPostMerge()
 	if err := cfg.Validate(); err != nil {
 		return nil, loadedFile{}, err
@@ -534,7 +536,32 @@ func (c *Config) applyPostMerge() {
 	}
 }
 
-func (c *Config) applyEnvOverrides() {
+// applyEnvOverrides lays the environment's overrides over the file. A
+// variable that is set but cannot be read as its setting's type is an error
+// naming it: dropping it would leave the agent running on a value nobody chose.
+func (c *Config) applyEnvOverrides() error {
+	var errs []error
+	envInt := func(name string, dst *int) {
+		if v := os.Getenv(name); v != "" {
+			n, err := parseInt(v)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("%s=%q is not a whole number", name, v))
+				return
+			}
+			*dst = n
+		}
+	}
+	envBool := func(name string, set func(bool)) {
+		if v := os.Getenv(name); v != "" {
+			b, ok := parseEnvBool(v)
+			if !ok {
+				errs = append(errs, fmt.Errorf("%s=%q is not true or false (use true/false, 1/0, yes/no or on/off)", name, v))
+				return
+			}
+			set(b)
+		}
+	}
+
 	if v := os.Getenv("CLIENT_ID"); v != "" {
 		c.ClientID = v
 	}
@@ -544,55 +571,24 @@ func (c *Config) applyEnvOverrides() {
 	if v := os.Getenv("AUTH_TOKEN"); v != "" {
 		c.AuthToken = v
 	}
-	if v := os.Getenv("STATS_INTERVAL_SEC"); v != "" {
-		if parsed, err := parseInt(v); err == nil {
-			c.StatsIntervalSec = parsed
-		}
-	}
-	if v := os.Getenv("HEARTBEAT_INTERVAL_SEC"); v != "" {
-		if parsed, err := parseInt(v); err == nil {
-			c.HeartbeatIntervalSec = parsed
-		}
-	}
-	if v := os.Getenv("UPDATE_CHECK_INTERVAL_HOURS"); v != "" {
-		if parsed, err := parseInt(v); err == nil {
-			c.UpdateCheckIntervalHours = parsed
-		}
-	}
-	if v := os.Getenv("UPDATE_CHECK_ENABLED"); v != "" {
-		if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
-			c.UpdateCheckEnabled = &b
-		}
-	}
-	if v := os.Getenv("PONG_TIMEOUT_SEC"); v != "" {
-		if parsed, err := parseInt(v); err == nil {
-			c.PongTimeoutSec = parsed
-		}
-	}
-	if v := os.Getenv("OHM_PORT"); v != "" {
-		if parsed, err := parseInt(v); err == nil {
-			c.OpenHardwareMonitorPort = parsed
-		}
-	}
+	envInt("STATS_INTERVAL_SEC", &c.StatsIntervalSec)
+	envInt("HEARTBEAT_INTERVAL_SEC", &c.HeartbeatIntervalSec)
+	envInt("UPDATE_CHECK_INTERVAL_HOURS", &c.UpdateCheckIntervalHours)
+	envBool("UPDATE_CHECK_ENABLED", func(b bool) { c.UpdateCheckEnabled = &b })
+	envInt("PONG_TIMEOUT_SEC", &c.PongTimeoutSec)
+	envInt("OHM_PORT", &c.OpenHardwareMonitorPort)
 	if v := os.Getenv("ADMIN_ALLOWED_COMMANDS"); v != "" {
 		c.Admin.Allowed = strings.Split(v, ",")
 	}
-	if v := os.Getenv("AGENT_SKIP_TLS_VERIFY"); v != "" {
-		if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
-			c.Transport.SkipTLSVerify = b
-		}
-	}
-	if v := os.Getenv("AGENT_LOGIN_ENABLED"); v != "" {
-		if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
-			c.Shell.Login = b
-		}
-	}
+	envBool("AGENT_SKIP_TLS_VERIFY", func(b bool) { c.Transport.SkipTLSVerify = b })
+	envBool("AGENT_LOGIN_ENABLED", func(b bool) { c.Shell.Login = b })
 	if v := os.Getenv("AGENT_LOGIN_PASSWORDLESS"); v != "" {
 		c.Shell.Passwordless = strings.Split(v, ",")
 		for i, account := range c.Shell.Passwordless {
 			c.Shell.Passwordless[i] = strings.TrimSpace(account)
 		}
 	}
+	return errors.Join(errs...)
 }
 
 func (c *Config) UpdateChecksEnabled() bool {
@@ -600,6 +596,19 @@ func (c *Config) UpdateChecksEnabled() bool {
 		return true
 	}
 	return *c.UpdateCheckEnabled
+}
+
+// parseEnvBool reads the spellings docker/entrypoint.sh's to_bool accepts,
+// case-insensitively, so a variable the entrypoint renders into the file is
+// read the same way when the agent applies it as an override.
+func parseEnvBool(val string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "1", "true", "yes", "on":
+		return true, true
+	case "0", "false", "no", "off":
+		return false, true
+	}
+	return false, false
 }
 
 func parseInt(val string) (int, error) {

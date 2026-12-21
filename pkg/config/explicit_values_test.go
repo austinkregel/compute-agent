@@ -100,6 +100,62 @@ func TestLoad_RefusesAnEnvOverrideOfZero(t *testing.T) {
 	}
 }
 
+// An override that can't be read as its setting's type stops the load, naming
+// the variable; it was dropped before, leaving the file's value in force.
+func TestLoad_RefusesAnUnreadableEnvOverride(t *testing.T) {
+	for name, value := range map[string]string{
+		"STATS_INTERVAL_SEC":          "30s",
+		"HEARTBEAT_INTERVAL_SEC":      "ten",
+		"UPDATE_CHECK_INTERVAL_HOURS": "1.5",
+		"PONG_TIMEOUT_SEC":            "x",
+		"OHM_PORT":                    "port",
+		"UPDATE_CHECK_ENABLED":        "y",
+		"AGENT_SKIP_TLS_VERIFY":       "t",
+		"AGENT_LOGIN_ENABLED":         "enabled",
+	} {
+		t.Run(name, func(t *testing.T) {
+			clearConfigEnv(t)
+			t.Setenv(name, value)
+			path := writeConfigFile(t, minimalConfig, 0o600)
+			_, err := Load(path)
+			if err == nil || !strings.Contains(err.Error(), name) || !strings.Contains(err.Error(), value) {
+				t.Fatalf("err = %v, want one naming %s=%q", err, name, value)
+			}
+		})
+	}
+}
+
+func TestLoad_NamesEveryUnreadableEnvOverride(t *testing.T) {
+	clearConfigEnv(t)
+	t.Setenv("STATS_INTERVAL_SEC", "fast")
+	t.Setenv("AGENT_SKIP_TLS_VERIFY", "maybe")
+	_, err := Load(writeConfigFile(t, minimalConfig, 0o600))
+	if err == nil || !strings.Contains(err.Error(), "STATS_INTERVAL_SEC") || !strings.Contains(err.Error(), "AGENT_SKIP_TLS_VERIFY") {
+		t.Fatalf("err = %v, want one naming both variables", err)
+	}
+}
+
+// The agent reads a boolean variable as docker/entrypoint.sh's to_bool does,
+// since in a container both read the same variable.
+func TestLoad_ReadsEnvBooleansAsTheEntrypointDoes(t *testing.T) {
+	for value, want := range map[string]bool{
+		"1": true, "true": true, "YES": true, "On": true,
+		"0": false, "False": false, "no": false, "OFF": false,
+	} {
+		t.Run(value, func(t *testing.T) {
+			clearConfigEnv(t)
+			t.Setenv("AGENT_SKIP_TLS_VERIFY", value)
+			cfg, err := Load(writeConfigFile(t, minimalConfig, 0o600))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Transport.SkipTLSVerify != want {
+				t.Fatalf("AGENT_SKIP_TLS_VERIFY=%q read as %v, want %v", value, cfg.Transport.SkipTLSVerify, want)
+			}
+		})
+	}
+}
+
 func TestLoad_RefusesNullWhereItWouldKeepTheDefault(t *testing.T) {
 	for key, fragment := range map[string]string{
 		"statsIntervalSec":          `"statsIntervalSec": null`,

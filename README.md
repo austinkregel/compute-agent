@@ -198,6 +198,14 @@ Environment overrides:
 | `LOG_FILE` | log file path; takes precedence over `logging.file` |
 | `CLIENT_CONFIG_PATH` | alternate config path (also `--config`) |
 
+A variable that is set but empty counts as unset. A whole-number variable must
+be a whole number, and a true/false one must read `true`/`false`, `1`/`0`,
+`yes`/`no` or `on`/`off` in any case (the spellings `docker/entrypoint.sh`
+accepts). Any other value stops the agent at start with an error naming the
+variable and its value, rather than leaving the file's value in force. A value
+that parses but can't be used, such as `STATS_INTERVAL_SEC=0`, fails
+validation like the same value in the file.
+
 ### Config migration
 
 On every start the agent compares its config file with the file's values merged
