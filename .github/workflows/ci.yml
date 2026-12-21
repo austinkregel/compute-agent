@@ -67,9 +67,10 @@ jobs:
             --entrypoint /usr/local/bin/entrypoint.sh compute-agent:ci \
             bash -c 'jq -e ".clientId == \"ci-ha\" and (.dirBrowse.allowedRoots | index(\"/homeassistant\"))" /data/agent-config.json'
 
-      # The command token was removed. Neither source renders it, and a
-      # container still setting its variables stops instead of ignoring them.
-      - name: Entrypoint drops the command token and refuses its variables
+      # The command token, Docker and backup features were removed. Neither
+      # source renders the token, and a container still setting any removed
+      # feature's variable stops instead of ignoring it.
+      - name: Entrypoint drops the command token and refuses removed variables
         run: |
           set -euo pipefail
           docker run --rm \
@@ -81,7 +82,9 @@ jobs:
           docker run --rm -v /tmp/hadata:/data \
             --entrypoint /usr/local/bin/entrypoint.sh compute-agent:ci \
             bash -c 'jq -e ".admin | has(\"requireToken\") or has(\"commandToken\") | not" /data/agent-config.json'
-          for var in REQUIRE_COMMAND_TOKEN=true COMMAND_TOKEN=ci-command-token; do
+          for var in REQUIRE_COMMAND_TOKEN=true COMMAND_TOKEN=ci-command-token \
+              AGENT_DOCKER_ENABLED=false AGENT_DOCKER_SOCKET=/var/run/docker.sock \
+              BACKUP_SOURCE_ROOTS=/config BACKUP_DEST_ROOTS=/data; do
             if docker run --rm \
                 -e SERVER_URL=wss://example.invalid/ws/agent \
                 -e AUTH_TOKEN=ci-token \

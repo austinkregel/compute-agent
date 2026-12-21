@@ -536,10 +536,16 @@ reads, the entrypoint understands `LOG_LEVEL`, `TRANSPORT_PATH`,
 `ENABLE_ALERTS`, `ALERTS_SCAN_INTERVAL_SEC` and
 `DIRBROWSE_ROOTS` (the last is a comma-separated list).
 
-`REQUIRE_COMMAND_TOKEN` and `COMMAND_TOKEN` were removed with the command
-token: every command from the control plane is already authenticated by the
-connection's command signature. The entrypoint stops, naming the variable,
-while either is set to anything but an empty value.
+Variables of removed features stop the entrypoint, naming the variable and
+why, while any is set to anything but an empty value:
+
+- `REQUIRE_COMMAND_TOKEN` and `COMMAND_TOKEN`, removed with the command token:
+  every command from the control plane is already authenticated by the
+  connection's command signature.
+- `AGENT_DOCKER_ENABLED` and `AGENT_DOCKER_SOCKET`: the agent no longer
+  manages Docker.
+- `BACKUP_SOURCE_ROOTS` and `BACKUP_DEST_ROOTS`: the agent no longer runs
+  backups.
 
 File access defaults deliberately narrow: only `/data`, plus `/host` when the
 host filesystem is mounted there (`-v /:/host:ro`). Widen it explicitly rather
