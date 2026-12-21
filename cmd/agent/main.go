@@ -22,9 +22,15 @@ type agentRunner interface {
 
 // newAgent is an indirection to make cmd/agent testable. cfgPath is the path
 // the config was loaded from; self-update hands it to a downloaded binary's
-// --check-config before installing it.
-var newAgent = func(cfgPath string, cfg *config.Config, log *logging.Logger) (agentRunner, error) {
-	return app.New(cfg, cfgPath, log)
+// --check-config before installing it. It raises the alert for a config file
+// that could not be migrated.
+var newAgent = func(cfgPath string, cfg *config.Config, mig config.Migration, log *logging.Logger) (agentRunner, error) {
+	a, err := app.New(cfg, cfgPath, log)
+	if err != nil {
+		return nil, err
+	}
+	a.RaiseConfigMigrationAlert(mig)
+	return a, nil
 }
 
 // printVersion prints the version information and exits.
@@ -87,34 +93,26 @@ func main() {
 	}
 }
 
-// runCheckConfig loads the config through the same loader runAgent uses and
-// reports whether it can be used. It must never write the config file or start
-// anything: a running agent runs a downloaded release this way before
-// installing it (see trySelfUpdate), so whatever this does happens on the
-// machine before the operator has accepted the new release.
+// runCheckConfig loads the config and reports whether it can be used. It must
+// never write the config file or start anything: a running agent runs a
+// downloaded release this way before installing it (see trySelfUpdate), so
+// whatever this does happens on the machine before the operator has accepted
+// the new release. config.Load is LoadAndMigrate's load without the rewrite.
 func runCheckConfig(cfgPath string) int {
-	if _, err := loadConfig(cfgPath); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+	if _, err := config.Load(cfgPath); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to load config: %v\n", err)
 		return 1
 	}
 	return 0
 }
 
-// loadConfig is the one way both a start and --check-config read the config.
-func loadConfig(cfgPath string) (*config.Config, error) {
-	cfg, err := config.Load(cfgPath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load config: %w", err)
-	}
-	return cfg, nil
-}
-
-// runAgent loads config, initializes logging, and runs the agent until ctx is
-// canceled or the agent returns. It returns a process exit code (0 on success).
+// runAgent loads (and migrates) config, initializes logging, and runs the agent
+// until ctx is canceled or the agent returns. It returns a process exit code (0
+// on success).
 func runAgent(ctx context.Context, cfgPath string) int {
-	cfg, err := loadConfig(cfgPath)
+	cfg, mig, err := config.LoadAndMigrate(cfgPath)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintf(os.Stderr, "failed to load config: %v\n", err)
 		return 1
 	}
 
@@ -128,7 +126,9 @@ func runAgent(ctx context.Context, cfgPath string) int {
 	}
 	defer log.Sync() // best effort
 
-	agent, err := newAgent(cfgPath, cfg, log)
+	app.LogConfigMigration(log, mig)
+
+	agent, err := newAgent(cfgPath, cfg, mig, log)
 	if err != nil {
 		log.Error("startup failed", "error", err)
 		return 1

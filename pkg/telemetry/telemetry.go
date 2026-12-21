@@ -72,7 +72,6 @@ type Publisher struct {
 
 	alertsMu       sync.Mutex
 	lastAlertsScan time.Time
-	cachedAlerts   *sysalerts.AlertSnapshot
 }
 
 // NewPublisher creates a telemetry publisher.
@@ -88,20 +87,34 @@ func NewPublisher(cfg *config.Config, log *logging.Logger, emitter transport.Emi
 			log.Debug(msg)
 		}
 	}
-	// Initialize OS alerts monitor (Linux only for now)
-	if cfg != nil && cfg.Alerts.Enabled {
-		alertsCfg := sysalerts.MonitorConfig{
+	// The alerts monitor always exists, so the agent can raise alerts about
+	// itself (SetAlertCondition). alerts.enabled decides only whether it scans
+	// the system logs, which it does on Linux only.
+	var alertsCfg sysalerts.MonitorConfig
+	if cfg != nil {
+		alertsCfg = sysalerts.MonitorConfig{
 			Enabled:       cfg.Alerts.Enabled,
 			ScanInterval:  cfg.Alerts.ScanIntervalSec,
 			MaxAlerts:     cfg.Alerts.MaxAlerts,
 			LookbackHours: cfg.Alerts.LookbackHours,
 			Categories:    cfg.Alerts.Categories,
 		}
-		p.alerts = sysalerts.NewMonitor(alertsCfg, log)
-		// Do an initial scan
-		p.alerts.Scan()
 	}
+	var alertsLog sysalerts.Logger
+	if log != nil {
+		alertsLog = log
+	}
+	p.alerts = sysalerts.NewMonitor(alertsCfg, alertsLog)
+	// Initial scan (a no-op when scanning is disabled).
+	p.alerts.Scan()
 	return p
+}
+
+// SetAlertCondition raises an alert about a condition the agent found in
+// itself. It is part of every stats sample from then on; see
+// sysalerts.Monitor.SetCondition.
+func (p *Publisher) SetAlertCondition(severity, category, message string) sysalerts.Alert {
+	return p.alerts.SetCondition(severity, category, message)
 }
 
 // BatterySupported reports whether this platform has a battery telemetry
@@ -271,7 +284,8 @@ func (p *Publisher) emitSample() {
 		}
 	}
 
-	// OS alerts (kernel panics, segfaults, OOM, hardware errors, etc.)
+	// Alerts: OS events (kernel panics, segfaults, OOM, hardware errors, etc.)
+	// and conditions the agent raised about itself.
 	if alerts := p.getAlertsCached(); alerts != nil && len(alerts.Alerts) > 0 {
 		sample.Alerts = alerts
 		if alerts.HasCritical {
@@ -542,7 +556,8 @@ func (p *Publisher) getServiceHealthCached() *ServiceHealth {
 	return p.cachedServiceHealth
 }
 
-// getAlertsCached returns OS alerts, rescanning periodically based on config.
+// getAlertsCached returns the alert snapshot, rescanning the system logs
+// periodically based on config.
 func (p *Publisher) getAlertsCached() *sysalerts.AlertSnapshot {
 	if p.alerts == nil {
 		return nil
@@ -558,15 +573,13 @@ func (p *Publisher) getAlertsCached() *sysalerts.AlertSnapshot {
 	defer p.alertsMu.Unlock()
 
 	now := time.Now()
-	if !p.lastAlertsScan.IsZero() && now.Sub(p.lastAlertsScan) < scanInterval {
-		return p.cachedAlerts
+	if p.lastAlertsScan.IsZero() || now.Sub(p.lastAlertsScan) >= scanInterval {
+		p.lastAlertsScan = now
+		p.alerts.Scan()
 	}
-	p.lastAlertsScan = now
-
-	// Run a fresh scan
-	p.alerts.Scan()
-	p.cachedAlerts = p.alerts.Snapshot()
-	return p.cachedAlerts
+	// Only the scan is rate-limited. The snapshot is taken every time, so an
+	// alert the agent raises between scans is in the next sample.
+	return p.alerts.Snapshot()
 }
 
 func (p *Publisher) rateLimitedWarn(last *time.Time, every time.Duration, msg string, args ...any) {

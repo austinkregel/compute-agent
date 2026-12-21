@@ -4,12 +4,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 
+	"github.com/austinkregel/compute-agent/pkg/fileops"
 	"github.com/austinkregel/compute-agent/pkg/terminal"
 )
 
@@ -289,26 +291,47 @@ func DefaultPath() string {
 }
 
 // Load reads the config file, deep-merges it over the built-in defaults,
-// applies env overrides, and validates the result.
+// applies env overrides, and validates the result. It never writes the file;
+// LoadAndMigrate is Load plus bringing the file up to date.
 //
 // Because we unmarshal the user's JSON into a pre-populated struct, any
 // fields absent from the file keep their default values. This prevents
 // configuration drift when new fields are added across releases.
 func Load(path string) (*Config, error) {
-	raw, err := os.ReadFile(path)
+	cfg, _, err := load(path)
+	return cfg, err
+}
+
+func load(path string) (*Config, loadedFile, error) {
+	f, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("read config: %w", err)
+		return nil, loadedFile{}, fmt.Errorf("read config: %w", err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, loadedFile{}, fmt.Errorf("read config: %w", err)
+	}
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return nil, loadedFile{}, fmt.Errorf("read config: %w", err)
 	}
 	cfg := defaultConfig()
 	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return nil, fmt.Errorf("parse config: %w", err)
+		return nil, loadedFile{}, fmt.Errorf("parse config: %w", err)
+	}
+	// What a migrated file holds: the file over the defaults, taken before
+	// anything from the environment or derived from other fields is applied.
+	migrated, err := encodeConfig(cfg)
+	if err != nil {
+		return nil, loadedFile{}, fmt.Errorf("encode config: %w", err)
 	}
 	cfg.applyEnvOverrides()
 	cfg.applyPostMerge()
 	if err := cfg.Validate(); err != nil {
-		return nil, err
+		return nil, loadedFile{}, err
 	}
-	return &cfg, nil
+	return &cfg, loadedFile{raw: raw, version: fileops.Version(info), migrated: migrated}, nil
 }
 
 // Validate ensures the minimum viable fields are set.

@@ -185,6 +185,38 @@ Environment overrides:
 | `LOG_FILE` | log file path; takes precedence over `logging.file` |
 | `CLIENT_CONFIG_PATH` | alternate config path (also `--config`) |
 
+### Config migration
+
+On every start the agent compares its config file with the file's values merged
+over the defaults, both read as JSON. When they differ in meaning (keys it no
+longer reads, such as the old `docker` section, or keys the file lacks), it
+replaces the file with that merge: two-space indented, written to a temporary
+file in the same directory, synced and renamed over the original, keeping its
+owner, permissions and extended attributes (on Windows its access control list;
+the owner becomes the agent's account). A symbolic link is followed to the file
+it points to. Formatting or key order alone never causes a rewrite.
+
+What gets written is the file over the defaults only, taken before environment
+overrides and the values the agent derives from other fields (such as
+`LOG_FILE`, or the 60-second `admin.rateLimitWindowSec` default when only
+`rateLimitMax` is set). A token supplied through `AUTH_TOKEN` is never written.
+The file is rewritten only once the config has loaded and validated. Defaults
+written this way stay in the file: a later release that changes a default does
+not change it for this machine.
+
+The keys removed and added are logged by name at info level; values are never
+logged. If the file cannot be replaced (it has no write permission, the agent
+cannot write to its directory or the mount is read-only, it is mounted into a
+container as a single file, or it has other hard links), the agent keeps
+running on the migrated config in memory, logs the failure at error level, and
+raises a machine alert shown on the dashboard's Overview: severity `error`,
+category `config`, source `agent`, with a message such as `Config at
+/data/agent-config.json could not be migrated: the file is read-only. Removed:
+docker, docker.enabled. Missing: kiosk.listenAddr, 12 more.` It names keys only
+and stays within 500 bytes. The alert is in every stats sample until the agent
+restarts, including where kernel log alerts are off (`alerts.enabled`), and the
+next start checks the file again.
+
 ### Direct mode
 
 Direct mode is an optional inbound WSS listener that lets a trusted IDE client reach the agent over a private network, without going through the control plane. It exposes only file and shell operations. It is disabled by default and will not start without all of:
@@ -383,8 +415,11 @@ A ready-made compose file lives at [`docker/compose.yaml`](docker/compose.yaml).
 | Environment variables | Otherwise |
 
 A config the entrypoint generated is marked with a sibling `.generated` file, so
-changing an environment variable and restarting re-renders it, while a config
-you mounted yourself is never overwritten. Whichever source wins, the agent's
+changing an environment variable and restarting re-renders it, while the
+entrypoint never overwrites a config you mounted yourself. The agent still
+[migrates](#config-migration) whichever file it is given; a config mounted as a
+single file (`-v ./agent-config.json:/data/agent-config.json`) cannot be renamed
+over, so the agent raises the config alert instead. Whichever source wins, the agent's
 own environment overrides (`SERVER_URL`, `AUTH_TOKEN`, `CLIENT_ID`,
 `STATS_INTERVAL_SEC`, … — see `applyEnvOverrides` in `pkg/config/config.go`)
 still apply on top.

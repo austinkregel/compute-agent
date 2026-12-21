@@ -117,8 +117,12 @@ running as root.
 | Kiosk layout and content stores | `0600`, in the process working directory |
 | Uploaded files | caller-supplied mode, parent directories `0755` |
 | Updated binaries | `0755` |
+| Its config file, when [migrating](README.md#config-migration) it | the file's own owner, mode and extended attributes (Windows: its access control list), atomic rename |
 
-The agent never writes its own config file; installers do that.
+Installers write the config file. The agent rewrites it only to migrate it:
+dropping keys it no longer reads and adding missing defaults, never values from
+the environment. A file without write permission is left alone, and so is one
+the agent cannot replace; either raises a `config` alert instead.
 
 ## Platform differences
 
