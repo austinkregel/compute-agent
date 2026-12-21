@@ -121,6 +121,15 @@ func newPublisher(cfg *config.Config, log *logging.Logger, emitter transport.Emi
 	if cfg.StatsIntervalSec <= 0 {
 		return nil, fmt.Errorf("statsIntervalSec must be greater than 0, got %d", cfg.StatsIntervalSec)
 	}
+	// Run ticks every statsIntervalSec. A value too large for a time.Duration
+	// wraps to one the ticker panics on, after the agent has started.
+	if interval := statsInterval(cfg); interval <= 0 {
+		return nil, fmt.Errorf("statsIntervalSec must be greater than 0, got %s", interval)
+	}
+	// 0 is the same interval as on mains.
+	if interval := batteryStatsInterval(cfg); interval < 0 {
+		return nil, fmt.Errorf("statsIntervalBatterySec must not be negative, got %s", interval)
+	}
 	if cfg.Alerts.ScanIntervalSec <= 0 {
 		return nil, fmt.Errorf("alerts.scanIntervalSec must be greater than 0, got %d", cfg.Alerts.ScanIntervalSec)
 	}
@@ -160,6 +169,15 @@ func newPublisher(cfg *config.Config, log *logging.Logger, emitter transport.Emi
 	}
 	p.alerts = alerts
 	return p, nil
+}
+
+// statsInterval is how often Run emits a sample.
+func statsInterval(cfg *config.Config) time.Duration {
+	return time.Duration(cfg.StatsIntervalSec) * time.Second
+}
+
+func batteryStatsInterval(cfg *config.Config) time.Duration {
+	return time.Duration(cfg.StatsIntervalBatterySec) * time.Second
 }
 
 // SetAlertCondition raises an alert about a condition the agent found in
@@ -210,7 +228,7 @@ func CollectThermalSample() ([]ThermalSensor, error) {
 // Run blocks, emitting stats until context cancellation.
 func (p *Publisher) Run(ctx context.Context) error {
 	intervalSec := p.cfg.StatsIntervalSec
-	pace := newPace(time.Duration(intervalSec)*time.Second, time.Duration(p.cfg.StatsIntervalBatterySec)*time.Second, time.Now())
+	pace := newPace(statsInterval(p.cfg), batteryStatsInterval(p.cfg), time.Now())
 	p.sleep.woke() // from here on
 	timer := time.NewTimer(p.nextLook(pace, time.Now()))
 	defer timer.Stop()

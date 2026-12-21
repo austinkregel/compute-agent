@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/austinkregel/compute-agent/pkg/config"
+	"github.com/austinkregel/compute-agent/pkg/identity"
 	"github.com/austinkregel/compute-agent/pkg/logging"
 )
 
@@ -423,6 +424,44 @@ func TestCheckConfig_ValidConfigExitsZeroAndWritesNothing(t *testing.T) {
 	}
 }
 
+// A machine that has moved to its own key has no shared secret. An update refused for that would
+// leave it on its old release for good.
+func TestCheckConfig_AcceptsAMachineWithItsOwnKey(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "agent-config.json")
+	config := []byte(`{"clientId":"test","serverUrl":"https://example.com","docker":{"enabled":true}}`)
+	if err := os.WriteFile(cfgPath, config, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := runCheckConfigHelper(t, cfgPath, filepath.Join(dir, "agent.log")); code == 0 || !strings.Contains(stderr, "isn't registered") {
+		t.Fatalf("without a key: exit %d, stderr %q", code, stderr)
+	}
+	id, err := identity.New("test", "https://example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id.Stage, id.ServerKey = identity.StageRegistered, id.Public()
+	idPath := filepath.Join(dir, identity.FileName)
+	if err := id.Save(idPath, ""); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := os.ReadFile(idPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := runCheckConfigHelper(t, cfgPath, filepath.Join(dir, "agent.log")); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, stderr)
+	}
+	for path, want := range map[string][]byte{cfgPath: config, idPath: stored} {
+		if now, err := os.ReadFile(path); err != nil || !bytes.Equal(now, want) {
+			t.Errorf("%s was changed: %v", path, err)
+		}
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 2 {
+		t.Errorf("it left %v, %v", entries, err)
+	}
+}
+
 func TestCheckConfig_InvalidConfigFailsWithLoaderMessage(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "agent-config.json")
@@ -643,6 +682,7 @@ func TestCheckConfig_RefusesWhatAStartRefusesWithItsMessage(t *testing.T) {
 		{"kiosk kind", map[string]any{"kiosk.enabled": true, "kiosk.defaultKind": "slideshow"}, nil, `kiosk.defaultKind: "slideshow"`},
 		{"transport server URL", map[string]any{"serverUrl": "wss://[::1"}, nil, "startup failed: transport: parse server URL:"},
 		{"transport heartbeat overflow", map[string]any{"heartbeatIntervalSec": 9223372037}, nil, "startup failed: transport: heartbeatIntervalSec must be greater than 0, got -"},
+		{"telemetry stats interval overflow", map[string]any{"statsIntervalSec": 9223372037}, nil, "startup failed: telemetry: statsIntervalSec must be greater than 0, got -"},
 		{"telemetry update interval overflow", map[string]any{"updateCheckIntervalHours": 2562048}, nil, "startup failed: telemetry: updateCheckIntervalHours must be greater than 0, got -"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

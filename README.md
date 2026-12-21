@@ -393,7 +393,7 @@ reporting mode refuses the server's offer as it does other commands, so run `com
 
 With `"mode": "reporting"` the agent sends its stats and nothing else, whatever the server says. It
 refuses every command but `device_state` and `agent_update`, and doesn't start direct mode, kiosk,
-telephony, login terminals or the watching of containers. The capabilities say so. The server can
+telephony or login terminals. The capabilities say so. The server can
 only say when to look for an update, not which one: the agent takes the newest release of this
 repository, if it is newer. It also looks by itself, every `updateCheckIntervalHours`.
 
@@ -764,7 +764,7 @@ Before the swap, the agent copies the new binary next to its own as `<binary>.ne
 
 - loading the config: the file read and parsed over the defaults, the environment overrides, validation, and working out the file's [migration](#config-migration). An older file with keys this release no longer reads (such as `admin.requireToken`, `admin.commandToken` or the `docker` section) is accepted as a start accepts it, but not rewritten; the next start migrates it. The message is `failed to load config: <reason>`.
 - the logging level, as `failed to init logger: <reason>`. The config loader refuses the same levels first, so in practice this message comes from the loader.
-- each subsystem's own check on the settings it reads: the allowlist mode, the admin runner (limits, allowlist entries, trusted signers), the control-plane connection (the `serverUrl` must parse; `heartbeatIntervalSec`, `pongTimeoutSec` and `transport.maxClockSkewSec` must still be positive as durations), telemetry and alerts (`updateCheckIntervalHours` likewise, when `updateCheckEnabled` is on), and the kiosk settings when `kiosk.enabled` is on. The message is `startup failed: <reason>`, the error a start logs as `startup failed`.
+- each subsystem's own check on the settings it reads: the allowlist mode, the admin runner (limits, allowlist entries, trusted signers), the control-plane connection (the `serverUrl` must parse; `heartbeatIntervalSec`, `pongTimeoutSec` and `transport.maxClockSkewSec` must still be positive as durations), telemetry and alerts (`statsIntervalSec` likewise, and `updateCheckIntervalHours` when `updateCheckEnabled` is on), and the kiosk settings when `kiosk.enabled` is on. The message is `startup failed: <reason>`, the error a start logs as `startup failed`.
 
 What a start only finds by acquiring something is not checked, because checking it would mean doing it: whether the log file (`logging.file` or `LOG_FILE`) and its directory can be created and opened, whether the kiosk can start, whether direct mode is configured well enough to start, and whether the kiosk and direct-mode listeners can bind. A kiosk or direct mode that cannot start leaves the agent running without it, so a start accepts those configs and so does `--check-config`. A listener that cannot bind stops the running agent with an error; `--check-config` does not see that.
 

@@ -7,6 +7,7 @@ import (
 
 	"github.com/austinkregel/compute-agent/internal/kiosk"
 	"github.com/austinkregel/compute-agent/pkg/config"
+	"github.com/austinkregel/compute-agent/pkg/identity"
 	"github.com/austinkregel/compute-agent/pkg/logging"
 	"github.com/austinkregel/compute-agent/pkg/testutil"
 )
@@ -34,6 +35,10 @@ func TestCheckConfig_RefusesWhatNewRefusesWithItsError(t *testing.T) {
 		{"transport pong timeout", func(c *config.Config) { c.PongTimeoutSec = 0 }, "transport: pongTimeoutSec must be greater than 0"},
 		{"transport clock skew", func(c *config.Config) { c.Transport.MaxClockSkewSec = 0 }, "transport: transport.maxClockSkewSec must be greater than 0"},
 		{"telemetry stats interval", func(c *config.Config) { c.StatsIntervalSec = 0 }, "telemetry: statsIntervalSec must be greater than 0"},
+		{"telemetry stats interval overflow", func(c *config.Config) { c.StatsIntervalSec = 9223372037 }, "telemetry: statsIntervalSec must be greater than 0, got -"},
+		{"telemetry battery interval", func(c *config.Config) { c.StatsIntervalBatterySec = -1 }, "telemetry: statsIntervalBatterySec must not be negative"},
+		{"telemetry battery interval overflow", func(c *config.Config) { c.StatsIntervalBatterySec = 9223372037 }, "telemetry: statsIntervalBatterySec must not be negative, got -"},
+		{"no secret and no key", func(c *config.Config) { c.AuthToken = "" }, "transport: auth token or the machine's key is required"},
 		{"telemetry scan interval", func(c *config.Config) { c.Alerts.ScanIntervalSec = 0 }, "telemetry: alerts.scanIntervalSec must be greater than 0"},
 		{"telemetry OHM port", func(c *config.Config) { c.OpenHardwareMonitorPort = 0 }, "telemetry: openHardwareMonitorPort must be a port number"},
 		{"telemetry update check unset", func(c *config.Config) { c.UpdateCheckEnabled = nil }, "telemetry: updateCheckEnabled must be set"},
@@ -78,6 +83,12 @@ func TestCheckConfig_AcceptsWhatNewStartsWithout(t *testing.T) {
 	}{
 		{"direct mode misconfigured", func(c *config.Config) { c.DirectMode.Enabled = true; c.DirectMode.ListenAddr = "" }},
 		{"kiosk cannot start", func(c *config.Config) { c.Kiosk.Enabled = true }},
+		{"a kiosk setting that reporting mode never uses", func(c *config.Config) {
+			c.Mode, c.Kiosk.Enabled, c.Kiosk.DefaultKind = config.ModeReporting, true, ""
+		}},
+		{"the machine's own key and no secret", func(c *config.Config) {
+			c.AuthToken, c.Identity = "", &identity.Identity{Name: c.ClientID, Stage: identity.StageRegistered}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			orig := newKiosk
