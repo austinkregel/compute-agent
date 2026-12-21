@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -66,22 +67,29 @@ func TestHelperProcess_Main(t *testing.T) {
 
 	switch mode {
 	case "agent_run_error":
-		newAgent = func(_ *config.Config, _ *logging.Logger) (agentRunner, error) {
+		newAgent = func(_ string, _ *config.Config, _ *logging.Logger) (agentRunner, error) {
 			return fakeAgent{runErr: errors.New("boom")}, nil
 		}
 	case "agent_run_canceled":
-		newAgent = func(_ *config.Config, _ *logging.Logger) (agentRunner, error) {
+		newAgent = func(_ string, _ *config.Config, _ *logging.Logger) (agentRunner, error) {
 			return fakeAgent{runErr: context.Canceled}, nil
 		}
 	case "agent_run_success":
-		newAgent = func(_ *config.Config, _ *logging.Logger) (agentRunner, error) {
+		newAgent = func(_ string, _ *config.Config, _ *logging.Logger) (agentRunner, error) {
 			return fakeAgent{runErr: nil}, nil
+		}
+	case "check_config":
+		// --check-config must not get as far as building an agent.
+		newAgent = func(_ string, _ *config.Config, _ *logging.Logger) (agentRunner, error) {
+			return nil, errors.New("--check-config started the agent")
 		}
 	}
 
 	switch mode {
 	case "version_flag":
 		os.Args = []string{"compute-agent", "-version"}
+	case "check_config":
+		os.Args = []string{"compute-agent", "--check-config", "--config", cfgPath}
 	case "invalid_config", "missing_config", "logger_init_failure", "agent_creation_failure", "agent_run_error", "agent_run_canceled", "agent_run_success":
 		os.Args = []string{"compute-agent", "--config", cfgPath}
 	default:
@@ -333,5 +341,108 @@ func TestMain_AgentRunSuccess(t *testing.T) {
 	// When agent.Run returns nil, the program should exit cleanly without any error output
 	if len(output) > 0 && strings.Contains(string(output), "error") {
 		t.Errorf("unexpected error output: %s", string(output))
+	}
+}
+
+// runCheckConfigHelper runs main with --check-config against cfgPath, with extraEnv
+// added, and LOG_FILE pointed at logPath so a start would be seen creating it.
+func runCheckConfigHelper(t *testing.T, cfgPath, logPath string, extraEnv ...string) (stdout, stderr string, exitCode int) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=TestHelperProcess_Main")
+	cmd.Env = append(os.Environ(),
+		"TEST_HELPER_MAIN=1",
+		"TEST_HELPER_MODE=check_config",
+		"TEST_HELPER_CONFIG="+cfgPath,
+		"LOG_FILE="+logPath,
+	)
+	cmd.Env = append(cmd.Env, extraEnv...)
+	var out, errOut strings.Builder
+	cmd.Stdout = &out
+	cmd.Stderr = &errOut
+	err := cmd.Run()
+	var exitErr *exec.ExitError
+	switch {
+	case err == nil:
+		return out.String(), errOut.String(), 0
+	case errors.As(err, &exitErr):
+		return out.String(), errOut.String(), exitErr.ExitCode()
+	}
+	t.Fatalf("run check-config helper: %v", err)
+	return "", "", -1
+}
+
+func TestCheckConfig_ValidConfigExitsZeroAndWritesNothing(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "agent-config.json")
+	logPath := filepath.Join(dir, "agent.log")
+	// Leaves most keys out, so a loader that filled in defaults and wrote them
+	// back would change the file.
+	original := []byte(`{"clientId":"test","serverUrl":"https://example.com","authToken":"token"}`)
+	if err := os.WriteFile(cfgPath, original, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	stdout, stderr, code := runCheckConfigHelper(t, cfgPath, logPath)
+
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stdout %q stderr %q", code, stdout, stderr)
+	}
+	if after, err := os.ReadFile(cfgPath); err != nil || !bytes.Equal(after, original) {
+		t.Fatalf("config changed by --check-config: err=%v\nbefore %q\nafter  %q", err, original, after)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	if len(entries) != 1 {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("--check-config left %q in the config dir, want only the config", names)
+	}
+}
+
+func TestCheckConfig_InvalidConfigFailsWithLoaderMessage(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "agent-config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"serverUrl":"https://example.com","authToken":"token"}`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	_, stderr, code := runCheckConfigHelper(t, cfgPath, filepath.Join(dir, "agent.log"))
+
+	if code == 0 {
+		t.Fatalf("exit 0 for a config without clientId; stderr %q", stderr)
+	}
+	if !strings.Contains(stderr, "failed to load config: clientId is required") {
+		t.Fatalf("stderr does not carry the loader's message: %q", stderr)
+	}
+}
+
+func TestCheckConfig_AppliesEnvOverridesLikeAStart(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "agent-config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"serverUrl":"https://example.com","authToken":"token"}`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	_, stderr, code := runCheckConfigHelper(t, cfgPath, filepath.Join(dir, "agent.log"), "CLIENT_ID=from-env")
+
+	if code != 0 {
+		t.Fatalf("exit %d with CLIENT_ID set, want 0; stderr %q", code, stderr)
+	}
+}
+
+func TestCheckConfig_MissingConfigFails(t *testing.T) {
+	dir := t.TempDir()
+
+	_, stderr, code := runCheckConfigHelper(t, filepath.Join(dir, "absent.json"), filepath.Join(dir, "agent.log"))
+
+	if code == 0 {
+		t.Fatalf("exit 0 for a missing config; stderr %q", stderr)
+	}
+	if !strings.Contains(stderr, "failed to load config: read config:") {
+		t.Fatalf("stderr does not carry the loader's message: %q", stderr)
 	}
 }

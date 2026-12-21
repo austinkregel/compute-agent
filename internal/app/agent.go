@@ -75,7 +75,10 @@ func isValidAuthorizedKeyLine(line string) bool {
 
 // Agent wires together the Go subsystems that replace the legacy Node.js agent.
 type Agent struct {
-	cfg       *config.Config
+	cfg *config.Config
+	// cfgPath is the path cfg was loaded from. Self-update has a downloaded
+	// binary check this file with --check-config before installing it.
+	cfgPath   string
 	log       *logging.Logger
 	transport *transport.Client
 	telemetry *telemetry.Publisher
@@ -101,10 +104,12 @@ type Agent struct {
 	execCancels map[string]context.CancelFunc
 }
 
-// New assembles the agent subsystems from config.
-func New(cfg *config.Config, log *logging.Logger) (*Agent, error) {
+// New assembles the agent subsystems from config. cfgPath is the path cfg was
+// loaded from.
+func New(cfg *config.Config, cfgPath string, log *logging.Logger) (*Agent, error) {
 	agent := &Agent{
 		cfg:         cfg,
+		cfgPath:     cfgPath,
 		log:         log,
 		logTail:     map[string]*tailHandle{},
 		uploads:     fileops.NewUploadManager(),
