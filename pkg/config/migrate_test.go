@@ -253,8 +253,8 @@ func TestLoadAndMigrate_EnvOverridesNotPersisted(t *testing.T) {
 	}
 }
 
-// A token only the environment supplies never reaches the file, even though
-// the file lacks the key and the migration adds it.
+// A token only the environment supplies never reaches the file, and neither
+// does the key for one.
 func TestLoadAndMigrate_EnvOnlyTokenNotPersisted(t *testing.T) {
 	clearConfigEnv(t)
 	t.Setenv("AUTH_TOKEN", "env-secret-token-5678")
