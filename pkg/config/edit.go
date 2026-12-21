@@ -156,7 +156,7 @@ func onlyChanged(before, after []byte, names ...string) error {
 // DropAuthToken takes the shared secret out of a config file. Everything else in it stays as it
 // is written, and so do the file's mode and owner. A file without the secret is left alone.
 func DropAuthToken(path string) error {
-	raw, err := os.ReadFile(path)
+	raw, version, err := readVersion(path)
 	if err != nil {
 		return err
 	}
@@ -170,13 +170,13 @@ func DropAuthToken(path string) error {
 	if err := onlyChanged(raw, edited, "authToken"); err != nil {
 		return err
 	}
-	return fileops.Replace(path, edited)
+	return rewrite(path, version, edited)
 }
 
 // SetServer writes to a config file which machine this is and which server it reports to, and
 // takes the shared secret out, for a machine that was paired. It creates a file that isn't there.
 func SetServer(path, clientID, serverURL string) error {
-	raw, err := os.ReadFile(path)
+	raw, version, err := readVersion(path)
 	if errors.Is(err, os.ErrNotExist) {
 		fresh, err := json.MarshalIndent(struct {
 			ClientID  string `json:"clientId"`
@@ -206,5 +206,5 @@ func SetServer(path, clientID, serverURL string) error {
 	if err := onlyChanged(raw, edited, "authToken", "serverUrl", "clientId"); err != nil {
 		return err
 	}
-	return fileops.Replace(path, edited)
+	return rewrite(path, version, edited)
 }

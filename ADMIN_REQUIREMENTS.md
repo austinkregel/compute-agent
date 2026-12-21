@@ -123,13 +123,18 @@ running as root.
 | Kiosk layout and content stores | `0600`, in the process working directory |
 | Uploaded files | caller-supplied mode, parent directories `0755` |
 | Updated binaries | `0755` |
+| Its config file, when [migrating](README.md#config-migration) it | the file's own owner, mode and extended attributes (Windows: its access control list), atomic rename |
 
-The agent changes its own config file only to take out `authToken`, the shared secret of older
-machines, once the machine has a key of its own. Everything else in it stays, and so do its mode
-and owner. `compute-agent pair` also sets `clientId` and `serverUrl`.
+Installers write the config file. The agent rewrites it only to migrate it:
+dropping keys it no longer reads and adding missing defaults, never values from
+the environment. A file without write permission is left alone, and so is one
+the agent cannot replace; either raises a `config` alert instead.
 
-In [reporting mode](README.md#reporting-mode) it writes only the identity, the state, the log, and
-an update of itself: the archive in the temp folder, then the binary.
+Once the machine has a key of its own, the agent also takes out `authToken`, the shared secret of
+older machines. `compute-agent pair` does that too, and sets `clientId` and `serverUrl`.
+
+In [reporting mode](README.md#reporting-mode) it writes only the config, the identity, the state,
+the log, and an update of itself: the archive in the temp folder, then the binary.
 
 ## Platform differences
 

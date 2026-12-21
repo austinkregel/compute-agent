@@ -377,3 +377,41 @@ func TestErrorCode(t *testing.T) {
 		}
 	}
 }
+
+func TestReplace_PutsTheWholeContentInPlace(t *testing.T) {
+	path, version := patchFile(t, "old content that is longer than the new one")
+	saved, err := Replace(path, version, []byte("new"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(t, path, "new")
+	if saved.Path != path || saved.Size != 3 || saved.Version != versionOf(t, path) {
+		t.Errorf("saved = %+v", saved)
+	}
+}
+
+func TestReplace_RefusesWhenTheFileWasChanged(t *testing.T) {
+	path, version := patchFile(t, "abc")
+	if err := os.WriteFile(path, []byte("abcd"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Replace(path, version, []byte("new")); !errors.Is(err, ErrStale) {
+		t.Fatalf("err = %v, want ErrStale", err)
+	}
+	check(t, path, "abcd")
+}
+
+func TestReplace_AsksForTheFileALinkLeadsTo(t *testing.T) {
+	path, version := patchFile(t, "abc")
+	link := filepath.Join(filepath.Dir(path), "link.txt")
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Replace(link, version, []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	check(t, path, "new")
+	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("the link was replaced: %v %v", info, err)
+	}
+}

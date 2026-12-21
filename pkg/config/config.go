@@ -4,12 +4,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 
+	"github.com/austinkregel/compute-agent/pkg/fileops"
 	"github.com/austinkregel/compute-agent/pkg/identity"
 	"github.com/austinkregel/compute-agent/pkg/terminal"
 )
@@ -27,8 +29,9 @@ type Config struct {
 	ClientID  string `json:"clientId"`
 	ServerURL string `json:"serverUrl"`
 	// AuthToken is the secret that all machines from before docs/DEVICE-IDENTITY.md share. It
-	// is only used to register this machine's own key, and not at all once that is done.
-	AuthToken string `json:"authToken"`
+	// is only used to register this machine's own key, and not at all once that is done. Without
+	// one the key is left out, so that a migration doesn't put it back.
+	AuthToken string `json:"authToken,omitempty"`
 	// IdentityFile holds this machine's key. Default: identity.json beside the config file.
 	// A relative path counts from the config file's folder.
 	IdentityFile string `json:"identityFile"`
@@ -321,42 +324,82 @@ func DefaultPath() string {
 }
 
 // Load reads the config file, deep-merges it over the built-in defaults,
-// applies env overrides, and validates the result.
+// applies env overrides, and validates the result. It never writes the file;
+// LoadAndMigrate is Load plus bringing the file up to date.
 //
 // Because we unmarshal the user's JSON into a pre-populated struct, any
 // fields absent from the file keep their default values. This prevents
 // configuration drift when new fields are added across releases.
 func Load(path string) (*Config, error) {
-	cfg, err := Read(path)
+	cfg, _, err := load(path)
+	return cfg, err
+}
+
+func load(path string) (*Config, loadedFile, error) {
+	cfg, file, err := read(path)
 	if err != nil {
-		return nil, err
+		return nil, loadedFile{}, err
 	}
 	if cfg.Identity, err = identity.Load(cfg.IdentityFile); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+		return nil, loadedFile{}, err
 	}
 	if err := cfg.Validate(); err != nil {
-		return nil, err
+		return nil, loadedFile{}, err
 	}
-	return cfg, nil
+	return cfg, file, nil
 }
 
 // Read is Load without the machine's identity, and without checking that the agent can run with
 // what the file says.
 func Read(path string) (*Config, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read config: %w", err)
-	}
-	return parse(path, raw)
+	cfg, _, err := read(path)
+	return cfg, err
 }
 
 // Defaults is what Read gives for a file that says nothing.
-func Defaults(path string) (*Config, error) { return parse(path, []byte("{}")) }
+func Defaults(path string) (*Config, error) {
+	cfg, _, err := parse(path, []byte("{}"))
+	return cfg, err
+}
 
-func parse(path string, raw []byte) (*Config, error) {
+func read(path string) (*Config, loadedFile, error) {
+	raw, version, err := readVersion(path)
+	if err != nil {
+		return nil, loadedFile{}, fmt.Errorf("read config: %w", err)
+	}
+	cfg, migrated, err := parse(path, raw)
+	if err != nil {
+		return nil, loadedFile{}, err
+	}
+	return cfg, loadedFile{raw: raw, version: version, migrated: migrated}, nil
+}
+
+// readVersion reads a file, and gives the fileops.Version of what it read.
+func readVersion(path string) (raw []byte, version string, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, "", err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, "", err
+	}
+	raw, err = io.ReadAll(f)
+	return raw, fileops.Version(info), err
+}
+
+// parse gives the config that raw is, and what a migrated file holds.
+func parse(path string, raw []byte) (*Config, []byte, error) {
 	cfg := defaultConfig()
 	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return nil, fmt.Errorf("parse config: %w", err)
+		return nil, nil, fmt.Errorf("parse config: %w", err)
+	}
+	// What a migrated file holds: the file over the defaults, taken before
+	// anything from the environment or derived from other fields is applied.
+	migrated, err := encodeConfig(cfg)
+	if err != nil {
+		return nil, nil, fmt.Errorf("encode config: %w", err)
 	}
 	cfg.applyEnvOverrides()
 	cfg.applyPostMerge()
@@ -364,7 +407,7 @@ func parse(path string, raw []byte) (*Config, error) {
 	if !filepath.IsAbs(cfg.IdentityFile) {
 		cfg.IdentityFile = filepath.Join(filepath.Dir(path), cfg.IdentityFile)
 	}
-	return &cfg, nil
+	return &cfg, migrated, nil
 }
 
 // Validate ensures the minimum viable fields are set.

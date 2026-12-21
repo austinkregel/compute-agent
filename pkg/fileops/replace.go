@@ -7,32 +7,6 @@ import (
 	"path/filepath"
 )
 
-// Replace gives an existing file new content in one go: after a crash it has the old or the new
-// one. The owner, permissions and extended attributes stay, and a symbolic link still leads to
-// it. A file that can't be written to is left alone.
-func Replace(path string, data []byte) error {
-	target, err := replaceable(path, func(string) error { return nil })
-	if err != nil {
-		return err
-	}
-	old, err := os.Open(target)
-	if err != nil {
-		return err
-	}
-	defer old.Close()
-	info, err := old.Stat()
-	if err != nil {
-		return err
-	}
-	return putInPlace(target, data, func(file *os.File) error {
-		if err := keepAttributes(file, old, info); err != nil {
-			return err
-		}
-		// Windows doesn't replace a file that is open.
-		return old.Close()
-	})
-}
-
 // WritePrivate writes a file that only its owner can read, in one go, whether it was there before
 // or not. When root writes it, it belongs to whoever has the file that like names, the file that
 // was there, or the folder: the first of these that exists.

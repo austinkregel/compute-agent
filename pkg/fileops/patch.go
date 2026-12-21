@@ -259,7 +259,31 @@ func checkEdits(edits []Edit, size int64) (int64, error) {
 }
 
 func (p *patch) apply(beforeReplace func()) (Saved, error) {
-	old, err := os.Open(p.path)
+	return replaceFile(p.path, p.version, p.writeTo, beforeReplace)
+}
+
+// Replace puts data in place of the file at path in one go, the way a patch does: whoever reads
+// the file sees the old or the new one, also after a crash, and the new one keeps the old one's
+// owner, permissions and access control list. A symbolic link is followed to the file it leads
+// to. version is what Version gave for the file when the caller read it; if the file is another
+// one now, nothing is written and the error is ErrStale.
+func Replace(path, version string, data []byte) (Saved, error) {
+	target, err := replaceable(path, func(string) error { return nil })
+	if err != nil {
+		return Saved{}, err
+	}
+	return replaceFile(target, version, func(file, _ *os.File, _ int64) error {
+		if _, err := file.Write(data); err != nil {
+			return fmt.Errorf("write: %w", err)
+		}
+		return nil
+	}, nil)
+}
+
+// replaceFile replaces the file at path, which must still be at version, by what write puts in a
+// new file next to it. write is given the old file and its size.
+func replaceFile(path, version string, write func(file, old *os.File, size int64) error, beforeReplace func()) (Saved, error) {
+	old, err := os.Open(path)
 	if err != nil {
 		return Saved{}, err
 	}
@@ -271,11 +295,11 @@ func (p *patch) apply(beforeReplace func()) (Saved, error) {
 	if err := checkReplaceable(info); err != nil {
 		return Saved{}, err
 	}
-	if Version(info) != p.version {
+	if Version(info) != version {
 		return Saved{}, ErrStale
 	}
 
-	dir := filepath.Dir(p.path)
+	dir := filepath.Dir(path)
 	file, err := os.CreateTemp(dir, ".patch-*")
 	if err != nil {
 		return Saved{}, fmt.Errorf("create the new file: %w", err)
@@ -287,7 +311,7 @@ func (p *patch) apply(beforeReplace func()) (Saved, error) {
 			os.Remove(file.Name())
 		}
 	}()
-	if err := p.writeTo(file, old, info.Size()); err != nil {
+	if err := write(file, old, info.Size()); err != nil {
 		return Saved{}, err
 	}
 	if err := keepAttributes(file, old, info); err != nil {
@@ -303,21 +327,21 @@ func (p *patch) apply(beforeReplace func()) (Saved, error) {
 		beforeReplace()
 	}
 	// Copying can take a while.
-	now, err := os.Stat(p.path)
+	now, err := os.Stat(path)
 	if err != nil {
 		return Saved{}, err
 	}
-	if Version(now) != p.version {
+	if Version(now) != version {
 		return Saved{}, ErrStale
 	}
 	if err := old.Close(); err != nil {
 		return Saved{}, err
 	}
-	if err := os.Rename(file.Name(), p.path); err != nil {
+	if err := os.Rename(file.Name(), path); err != nil {
 		return Saved{}, fmt.Errorf("replace the file: %w", err)
 	}
 	done = true
-	return savedAt(p.path)
+	return savedAt(path)
 }
 
 // writeTo writes the patched text of old.

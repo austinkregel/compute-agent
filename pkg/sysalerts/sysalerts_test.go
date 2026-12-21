@@ -1,8 +1,10 @@
 package sysalerts
 
 import (
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // mockLogger implements the Logger interface for testing.
@@ -445,6 +447,7 @@ func TestAllCategories(t *testing.T) {
 		"thermal":      false,
 		"watchdog":     false,
 		"network":      false,
+		"config":       false,
 	}
 
 	for _, c := range cats {
@@ -458,4 +461,107 @@ func TestAllCategories(t *testing.T) {
 			t.Errorf("expected category %q not found in AllCategories()", cat)
 		}
 	}
+}
+
+// A condition the agent raised stays in every snapshot: scans that fill the
+// MaxAlerts window with newer alerts do not push it out.
+func TestCondition_SurvivesMaxAlertsTrim(t *testing.T) {
+	m := NewMonitor(MonitorConfig{Enabled: true, MaxAlerts: 3, LookbackHours: 1, MaxMessageLen: 500}, mockLogger{})
+	cond := m.SetCondition("error", CategoryConfig, "Config at /x could not be migrated: the file is read-only.")
+
+	for round := 0; round < 3; round++ {
+		now := time.Now().Add(time.Duration(round+1) * time.Hour)
+		var entries []logEntry
+		for i := 0; i < 5; i++ {
+			entries = append(entries, logEntry{
+				timestamp: now.Add(time.Duration(i) * time.Minute),
+				message:   "I/O error on device " + string(rune('a'+i)),
+				source:    "test",
+			})
+		}
+		m.processEntries(entries, now)
+
+		snap := m.Snapshot()
+		if !containsAlert(snap.Alerts, cond) {
+			t.Fatalf("round %d: condition missing from snapshot %+v", round, snap.Alerts)
+		}
+		if snap.TotalCount != 3+1 {
+			t.Errorf("round %d: TotalCount = %d, want 4 (3 scanned + the condition)", round, snap.TotalCount)
+		}
+	}
+}
+
+// With log scanning off (the default everywhere but Linux) the condition is
+// still reported, in a snapshot whose times are valid.
+func TestCondition_ReportedWhenScanningDisabled(t *testing.T) {
+	m := NewMonitor(MonitorConfig{Enabled: false}, mockLogger{})
+	if got := len(m.Snapshot().Alerts); got != 0 {
+		t.Fatalf("expected no alerts before the condition, got %d", got)
+	}
+	cond := m.SetCondition("error", CategoryConfig, "Config at /x could not be migrated: the file is read-only.")
+	m.Scan() // a no-op while disabled
+
+	snap := m.Snapshot()
+	if len(snap.Alerts) != 1 || snap.Alerts[0] != cond {
+		t.Fatalf("snapshot alerts = %+v, want only the condition", snap.Alerts)
+	}
+	since, err := time.Parse(time.RFC3339, snap.Since)
+	if err != nil {
+		t.Fatalf("since %q: %v", snap.Since, err)
+	}
+	scanned, err := time.Parse(time.RFC3339, snap.LastScanTime)
+	if err != nil {
+		t.Fatalf("lastScanTime %q: %v", snap.LastScanTime, err)
+	}
+	if since.Format(time.RFC3339) != cond.Timestamp {
+		t.Errorf("since = %s, want the condition's time %s", snap.Since, cond.Timestamp)
+	}
+	if time.Since(scanned) > time.Minute {
+		t.Errorf("lastScanTime %s is not current", snap.LastScanTime)
+	}
+}
+
+func TestSetCondition_Fields(t *testing.T) {
+	m := NewMonitor(MonitorConfig{Enabled: true}, mockLogger{})
+	a := m.SetCondition("error", CategoryConfig, "msg")
+	if a.Severity != "error" || a.Category != "config" || a.Source != "agent" || a.Count != 1 || a.Message != "msg" {
+		t.Errorf("unexpected alert %+v", a)
+	}
+	if len(a.ID) != 16 {
+		t.Errorf("ID %q is not 16 hex characters", a.ID)
+	}
+	if _, err := time.Parse(time.RFC3339, a.Timestamp); err != nil {
+		t.Errorf("ts %q: %v", a.Timestamp, err)
+	}
+	// Raising the same condition again keeps the first one.
+	if again := m.SetCondition("error", CategoryConfig, "msg"); again != a {
+		t.Errorf("second SetCondition = %+v, want %+v", again, a)
+	}
+	if n := len(m.Snapshot().Alerts); n != 1 {
+		t.Errorf("expected 1 alert, got %d", n)
+	}
+	m.ClearCondition(a.ID)
+	if n := len(m.Snapshot().Alerts); n != 0 {
+		t.Errorf("expected no alerts after ClearCondition, got %d", n)
+	}
+}
+
+func TestSetCondition_CutsLongMessageOnCharacterBoundary(t *testing.T) {
+	m := NewMonitor(MonitorConfig{Enabled: true, MaxMessageLen: 20}, mockLogger{})
+	a := m.SetCondition("error", CategoryConfig, strings.Repeat("é", 30))
+	if len(a.Message) > 20 {
+		t.Errorf("message is %d bytes, want at most 20", len(a.Message))
+	}
+	if !utf8.ValidString(a.Message) || !strings.HasSuffix(a.Message, "...") {
+		t.Errorf("message %q is not valid UTF-8 ending in ...", a.Message)
+	}
+}
+
+func containsAlert(alerts []Alert, want Alert) bool {
+	for _, a := range alerts {
+		if a == want {
+			return true
+		}
+	}
+	return false
 }

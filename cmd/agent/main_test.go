@@ -67,20 +67,20 @@ func TestHelperProcess_Main(t *testing.T) {
 
 	switch mode {
 	case "agent_run_error":
-		newAgent = func(_ string, _ *config.Config, _ *logging.Logger) (agentRunner, error) {
+		newAgent = func(_ string, _ *config.Config, _ config.Migration, _ *logging.Logger) (agentRunner, error) {
 			return fakeAgent{runErr: errors.New("boom")}, nil
 		}
 	case "agent_run_canceled":
-		newAgent = func(_ string, _ *config.Config, _ *logging.Logger) (agentRunner, error) {
+		newAgent = func(_ string, _ *config.Config, _ config.Migration, _ *logging.Logger) (agentRunner, error) {
 			return fakeAgent{runErr: context.Canceled}, nil
 		}
 	case "agent_run_success":
-		newAgent = func(_ string, _ *config.Config, _ *logging.Logger) (agentRunner, error) {
+		newAgent = func(_ string, _ *config.Config, _ config.Migration, _ *logging.Logger) (agentRunner, error) {
 			return fakeAgent{runErr: nil}, nil
 		}
 	case "check_config":
 		// --check-config must not get as far as building an agent.
-		newAgent = func(_ string, _ *config.Config, _ *logging.Logger) (agentRunner, error) {
+		newAgent = func(_ string, _ *config.Config, _ config.Migration, _ *logging.Logger) (agentRunner, error) {
 			return nil, errors.New("--check-config started the agent")
 		}
 	}
@@ -444,5 +444,50 @@ func TestCheckConfig_MissingConfigFails(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "failed to load config: read config:") {
 		t.Fatalf("stderr does not carry the loader's message: %q", stderr)
+	}
+}
+
+// A config file that cannot be migrated does not stop the agent: it starts on
+// the migrated config and logs which keys it could not migrate, by name.
+func TestMain_UnmigratableConfigStillRuns(t *testing.T) {
+	tmpdir := t.TempDir()
+	cfgPath := filepath.Join(tmpdir, "config.json")
+	logPath := filepath.Join(tmpdir, "agent.log")
+
+	cfg := `{
+		"clientId": "test",
+		"serverUrl": "http://127.0.0.1:1",
+		"authToken": "main-test-secret-token",
+		"docker": {"enabled": true}
+	}`
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o400); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestHelperProcess_Main")
+	cmd.Env = append(os.Environ(),
+		"TEST_HELPER_MAIN=1",
+		"TEST_HELPER_MODE=agent_run_success",
+		"TEST_HELPER_CONFIG="+cfgPath,
+		"LOG_FILE="+logPath,
+	)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("expected zero exit; err=%v output=%s", err, output)
+	}
+	for _, want := range []string{"config file could not be migrated", "the file is read-only", `"docker.enabled"`} {
+		if !strings.Contains(string(output), want) {
+			t.Errorf("output lacks %q:\n%s", want, output)
+		}
+	}
+	if strings.Contains(string(output), "main-test-secret-token") {
+		t.Errorf("output holds the token:\n%s", output)
+	}
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != cfg {
+		t.Error("the read-only config file was changed")
 	}
 }

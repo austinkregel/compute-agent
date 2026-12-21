@@ -8,6 +8,7 @@ import (
 
 	"github.com/austinkregel/compute-agent/pkg/config"
 	"github.com/austinkregel/compute-agent/pkg/logging"
+	"github.com/austinkregel/compute-agent/pkg/sysalerts"
 	"github.com/shirou/gopsutil/v3/host"
 )
 
@@ -381,4 +382,48 @@ type failingEmitter struct{}
 
 func (f *failingEmitter) Emit(event string, payload any) error {
 	return context.Canceled
+}
+
+// An alert the agent raises about itself is in every stats sample, also with
+// OS alert scanning turned off (the default everywhere but Linux).
+func TestSetAlertCondition_InEveryStatsSample(t *testing.T) {
+	cfg := &config.Config{StatsIntervalSec: 60, Alerts: config.AlertsConfig{Enabled: false}}
+	log, _ := logging.New(logging.Options{Level: "error"})
+	emitter := &mockEmitter{}
+	pub := NewPublisher(cfg, log, emitter)
+
+	pub.EmitNow()
+	if got := sampleAlerts(t, emitter.Events()[0].payload); got != nil {
+		t.Fatalf("expected no alerts before the condition, got %+v", got)
+	}
+
+	want := pub.SetAlertCondition("error", "config", "Config at /x could not be migrated: the file is read-only.")
+	for i := 0; i < 3; i++ {
+		emitter.Clear()
+		pub.EmitNow()
+		alerts := sampleAlerts(t, emitter.Events()[0].payload)
+		if alerts == nil || len(alerts.Alerts) != 1 || alerts.Alerts[0] != want {
+			t.Fatalf("sample %d: alerts = %+v, want only %+v", i, alerts, want)
+		}
+	}
+}
+
+func sampleAlerts(t *testing.T, payload any) *sysalerts.AlertSnapshot {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stats struct {
+		Data *struct {
+			Alerts *sysalerts.AlertSnapshot `json:"alerts"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &stats); err != nil {
+		t.Fatal(err)
+	}
+	if stats.Data == nil {
+		t.Fatalf("stats payload has no data: %s", raw)
+	}
+	return stats.Data.Alerts
 }

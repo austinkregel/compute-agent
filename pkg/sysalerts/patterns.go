@@ -131,7 +131,9 @@ func categoryAllowed(category string, allowedCategories []string) bool {
 	return false
 }
 
-// AllCategories returns all supported alert category names.
+// AllCategories returns all supported alert category names: those the log
+// scanner classifies, plus CategoryConfig, which only the agent raises (see
+// Monitor.SetCondition). The dashboard mirrors this list.
 func AllCategories() []string {
 	return []string{
 		"kernel_panic",
@@ -144,5 +146,6 @@ func AllCategories() []string {
 		"thermal",
 		"watchdog",
 		"network",
+		CategoryConfig,
 	}
 }
