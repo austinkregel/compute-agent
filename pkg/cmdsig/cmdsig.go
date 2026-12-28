@@ -5,16 +5,20 @@
 //
 // # Security Model
 //
-// 1. At connection time, server and agent derive a session key from the
-//    shared authToken + a server-generated session nonce.
-// 2. Every command the server sends includes:
-//    - seq: monotonically increasing sequence number (prevents replay)
-//    - ts: Unix timestamp in milliseconds (freshness check)
-//    - sig: HMAC-SHA256(sessionKey, canonicalPayload)
-// 3. Agent verifies signature and rejects commands that:
-//    - Have invalid/missing signatures
-//    - Have out-of-order or duplicate sequence numbers
-//    - Have timestamps too far from agent's clock
+//  1. At connection time, server and agent derive a session key from the
+//     shared authToken + a server-generated session nonce.
+//  2. Every command the server sends includes:
+//     - seq: monotonically increasing sequence number (prevents replay)
+//     - ts: Unix timestamp in milliseconds (freshness check)
+//     - sig: HMAC-SHA256(sessionKey, canonicalPayload)
+//  3. Agent verifies signature and rejects commands that:
+//     - Have invalid/missing signatures
+//     - Have out-of-order or duplicate sequence numbers
+//     - Have timestamps too far from agent's clock
+//
+// A machine with a key of its own (see pkg/deviceauth) shares no secret with the server. There
+// the server signs with its Ed25519 key instead, for the session both sides made nonces for:
+// sig is then Ed25519(serverKey, "cmdsig-key-v1|" + sessionID + "|" + canonicalPayload).
 //
 // # Canonical Payload Format
 //
@@ -24,6 +28,7 @@
 package cmdsig
 
 import (
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -73,7 +78,7 @@ type SignedEnvelope struct {
 	// Ts is the Unix timestamp in milliseconds when the command was signed.
 	Ts int64 `json:"ts"`
 
-	// Sig is the hex-encoded HMAC-SHA256 signature.
+	// Sig is the hex-encoded signature: HMAC-SHA256, or Ed25519 for a machine with its own key.
 	Sig string `json:"sig"`
 
 	// Payload contains the actual command data as a raw JSON object.
@@ -83,17 +88,30 @@ type SignedEnvelope struct {
 
 // Signer creates signed command envelopes. Used by the server.
 type Signer struct {
-	sessionKey []byte
-	seq        int64
-	mu         sync.Mutex
+	sign func(canonical []byte) []byte
+	seq  int64
+	mu   sync.Mutex
 }
 
 // NewSigner creates a signer with the given session key.
 func NewSigner(sessionKey []byte) *Signer {
-	return &Signer{
-		sessionKey: sessionKey,
-		seq:        0,
-	}
+	return &Signer{sign: func(canonical []byte) []byte { return hmacOf(sessionKey, canonical) }}
+}
+
+// NewKeySigner creates a signer that uses the server's own key, for one session
+// (deviceauth.Session.ID).
+func NewKeySigner(server ed25519.PrivateKey, sessionID string) *Signer {
+	return &Signer{sign: func(canonical []byte) []byte { return ed25519.Sign(server, forSession(sessionID, canonical)) }}
+}
+
+func hmacOf(key, canonical []byte) []byte {
+	mac := hmac.New(sha256.New, key)
+	mac.Write(canonical)
+	return mac.Sum(nil)
+}
+
+func forSession(sessionID string, canonical []byte) []byte {
+	return append([]byte("cmdsig-key-v1|"+sessionID+"|"), canonical...)
 }
 
 // Sign wraps a command payload in a signed envelope.
@@ -132,14 +150,12 @@ func (s *Signer) computeSignature(env *SignedEnvelope) (string, error) {
 		return "", err
 	}
 
-	mac := hmac.New(sha256.New, s.sessionKey)
-	mac.Write(canonical)
-	return hex.EncodeToString(mac.Sum(nil)), nil
+	return hex.EncodeToString(s.sign(canonical)), nil
 }
 
 // Verifier validates signed command envelopes. Used by the agent.
 type Verifier struct {
-	sessionKey   []byte
+	good         func(canonical, sig []byte) bool
 	lastSeq      int64
 	seenSeqs     map[int64]struct{} // Track recent seqs for reorder tolerance
 	maxClockSkew time.Duration
@@ -149,8 +165,21 @@ type Verifier struct {
 
 // NewVerifier creates a verifier with the given session key.
 func NewVerifier(sessionKey []byte) *Verifier {
+	return newVerifier(func(canonical, sig []byte) bool {
+		return subtle.ConstantTimeCompare(hmacOf(sessionKey, canonical), sig) == 1
+	})
+}
+
+// NewKeyVerifier creates a verifier for what NewKeySigner signs, with the server's public key.
+func NewKeyVerifier(server ed25519.PublicKey, sessionID string) *Verifier {
+	return newVerifier(func(canonical, sig []byte) bool {
+		return len(server) == ed25519.PublicKeySize && ed25519.Verify(server, forSession(sessionID, canonical), sig)
+	})
+}
+
+func newVerifier(good func(canonical, sig []byte) bool) *Verifier {
 	return &Verifier{
-		sessionKey:   sessionKey,
+		good:         good,
 		lastSeq:      0,
 		seenSeqs:     make(map[int64]struct{}),
 		maxClockSkew: DefaultMaxClockSkew,
@@ -192,15 +221,11 @@ func (v *Verifier) Verify(env *SignedEnvelope) error {
 		return fmt.Errorf("canonical payload: %w", err)
 	}
 
-	mac := hmac.New(sha256.New, v.sessionKey)
-	mac.Write(canonical)
-	expected := mac.Sum(nil)
-
 	sigBytes, err := hex.DecodeString(env.Sig)
 	if err != nil {
 		return ErrInvalidSignature
 	}
-	if subtle.ConstantTimeCompare(expected, sigBytes) != 1 {
+	if !v.good(canonical, sigBytes) {
 		return ErrInvalidSignature
 	}
 
