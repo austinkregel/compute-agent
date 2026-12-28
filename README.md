@@ -598,3 +598,7 @@ It can also switch the agent between the headless and kiosk variants. The status
 A release build checks GitHub for a newer release each time it connects to the control plane, and installs it. Builds with `dev` in the version skip this check. The control plane can also ask an agent to update or to switch variants; its `/github-version-release` webhook, which the release workflow can notify, sends that request to every connected agent.
 
 Either way the agent downloads the latest release for its platform, checks it against the release's `checksums.txt`, swaps the binary and restarts. A release without that file is refused. It needs write access to its own binary and install directory.
+
+## Licence
+
+[MIT](LICENSE)
