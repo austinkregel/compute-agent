@@ -82,15 +82,16 @@ json_list_from_csv() {
 }
 
 # render_config — writes $CONFIG_PATH from the CFG_* variables set by a collector.
-# Written with mode 0600 first: it holds the auth token.
+# Written with mode 0600 first: it can hold a command token. The shared secret of agents from
+# before docs/DEVICE-IDENTITY.md is never written; the agent takes AUTH_TOKEN from the environment.
 render_config() {
   local tmp="${CONFIG_PATH}.tmp"
   ( umask 077
     jq -n \
       --arg clientId "$CFG_CLIENT_ID" \
       --arg serverUrl "$CFG_SERVER_URL" \
-      --arg authToken "$CFG_AUTH_TOKEN" \
       --argjson statsIntervalSec "$CFG_STATS_INTERVAL" \
+      --arg mode "$CFG_MODE" \
       --argjson heartbeatIntervalSec "$CFG_HEARTBEAT_INTERVAL" \
       --argjson pongTimeoutSec "$CFG_PONG_TIMEOUT" \
       --argjson updateCheckEnabled "$CFG_UPDATE_CHECK" \
@@ -115,7 +116,7 @@ render_config() {
       '{
         clientId: $clientId,
         serverUrl: $serverUrl,
-        authToken: $authToken,
+        mode: $mode,
         statsIntervalSec: $statsIntervalSec,
         heartbeatIntervalSec: $heartbeatIntervalSec,
         pongTimeoutSec: $pongTimeoutSec,
@@ -160,6 +161,28 @@ render_config() {
   : > "$GENERATED_MARKER"
 }
 
+# register — pairs the machine when there is a code and it has no identity yet. The identity is
+# kept beside the config, so the volume has to outlast the container. A code that is still set
+# afterwards does nothing.
+register() {
+  local identity="${AGENT_IDENTITY_FILE:-$(dirname "$CONFIG_PATH")/identity.json}"
+  if [ -n "${AUTH_TOKEN:-}" ]; then
+    export AUTH_TOKEN
+  else
+    # Not the empty string: the agent would not see the difference, but people would.
+    unset AUTH_TOKEN
+  fi
+  if [ -f "$identity" ]; then
+    [ -z "${PAIRING_CODE:-}" ] || log "this machine has an identity already; the pairing code is not used"
+  elif [ -n "${PAIRING_CODE:-}" ]; then
+    printf '%s\n' "$PAIRING_CODE" | /usr/local/bin/compute-agent pair "$CFG_SERVER_URL" \
+      --name "$CFG_CLIENT_ID" --config "$CONFIG_PATH" --code-file - || die "the machine isn't registered"
+  elif [ -z "${AUTH_TOKEN:-}" ]; then
+    die "this machine isn't registered: set PAIRING_CODE (pairing_code in the add-on) to a code from the dashboard"
+  fi
+  unset PAIRING_CODE
+}
+
 # ---------------------------------------------------------------------------
 # collectors
 # ---------------------------------------------------------------------------
@@ -179,7 +202,10 @@ collect_from_options() {
 
   CFG_CLIENT_ID=$(opt_or "client_id" "$(hostname)")
   CFG_SERVER_URL=$(opt_or "server_url" "")
-  CFG_AUTH_TOKEN=$(opt_or "auth_token" "")
+  # The agent reads both the same way as in plain Docker.
+  AUTH_TOKEN=$(opt_or "auth_token" "")
+  PAIRING_CODE=$(opt_or "pairing_code" "")
+  CFG_MODE=$(opt_or "mode" "full")
   CFG_STATS_INTERVAL=$(opt_or "stats_interval_sec" "60")
   CFG_HEARTBEAT_INTERVAL=$(opt_or "heartbeat_interval_sec" "20")
   CFG_PONG_TIMEOUT=$(opt_or "pong_timeout_sec" "90")
@@ -216,7 +242,7 @@ collect_from_env() {
     log "WARNING: CLIENT_ID unset, falling back to hostname '$CFG_CLIENT_ID'"
   fi
   CFG_SERVER_URL=$(env_or SERVER_URL "")
-  CFG_AUTH_TOKEN=$(env_or AUTH_TOKEN "")
+  CFG_MODE=$(env_or AGENT_MODE "full")
   CFG_STATS_INTERVAL=$(to_int STATS_INTERVAL_SEC "$(env_or STATS_INTERVAL_SEC "60")")
   CFG_HEARTBEAT_INTERVAL=$(to_int HEARTBEAT_INTERVAL_SEC "$(env_or HEARTBEAT_INTERVAL_SEC "20")")
   CFG_PONG_TIMEOUT=$(to_int PONG_TIMEOUT_SEC "$(env_or PONG_TIMEOUT_SEC "90")")
@@ -253,6 +279,15 @@ collect_from_env() {
 # main
 # ---------------------------------------------------------------------------
 
+# `docker run -it … pair <server>` and `… identity`: the agent's own commands, on this config.
+case "${1:-}" in
+  pair|identity)
+    # The config that pair creates is no operator's: the next start renders it from the environment.
+    [ -f "$CONFIG_PATH" ] || : > "$GENERATED_MARKER"
+    exec /usr/local/bin/compute-agent "$@" --config "$CONFIG_PATH"
+    ;;
+esac
+
 if [ -n "${AGENT_CONFIG_JSON:-}" ]; then
   log "writing config from AGENT_CONFIG_JSON -> $CONFIG_PATH"
   ( umask 077; printf '%s' "$AGENT_CONFIG_JSON" > "${CONFIG_PATH}.tmp" )
@@ -261,17 +296,17 @@ if [ -n "${AGENT_CONFIG_JSON:-}" ]; then
 elif [ -f "$OPTIONS_FILE" ]; then
   collect_from_options
   [ -n "$CFG_SERVER_URL" ] || die "server_url is required"
-  [ -n "$CFG_AUTH_TOKEN" ] || die "auth_token is required"
   render_config
   log "config written to $CONFIG_PATH"
+  register
 elif [ -f "$CONFIG_PATH" ] && [ ! -f "$GENERATED_MARKER" ]; then
   log "using operator-supplied config at $CONFIG_PATH"
 else
   collect_from_env
   [ -n "$CFG_SERVER_URL" ] || die "SERVER_URL is required (or mount a config at $CONFIG_PATH)"
-  [ -n "$CFG_AUTH_TOKEN" ] || die "AUTH_TOKEN is required (or mount a config at $CONFIG_PATH)"
   render_config
   log "config written to $CONFIG_PATH"
+  register
 fi
 
 log "starting $(/usr/local/bin/compute-agent --version 2>/dev/null || echo compute-agent)"

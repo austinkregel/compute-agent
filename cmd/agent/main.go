@@ -47,6 +47,14 @@ func main() {
 		os.Exit(terminal.Main(os.Args[2:]))
 	}
 
+	// compute-agent pair|identity (see pair.go)
+	if len(os.Args) > 1 && os.Args[1] == "pair" {
+		os.Exit(runPair(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "identity" {
+		os.Exit(runIdentity(os.Args[2:], os.Stdout, os.Stderr))
+	}
+
 	// compute-agent service install|uninstall|start|stop|status [--config PATH]
 	if len(os.Args) > 1 && os.Args[1] == "service" {
 		os.Exit(runServiceCommand(os.Args[2:]))

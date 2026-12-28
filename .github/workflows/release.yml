@@ -650,7 +650,7 @@ jobs:
               --network host --pid host \
               -v compute-agent-data:/data \
               -e SERVER_URL=wss://your-server/ws/agent \
-              -e AUTH_TOKEN=your-token \
+              -e PAIRING_CODE=code-from-the-dashboard \
               -e CLIENT_ID=your-machine \
               ghcr.io/austinkregel/compute-agent:${{ steps.version.outputs.version }}
             ```

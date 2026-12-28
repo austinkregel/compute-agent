@@ -100,22 +100,21 @@ install_binary() {
     info "Binary installed successfully"
 }
 
-# Create agent-config.json
+# Whether the machine can connect already: with a key of its own, or with the secret from before
+# (the agent moves off that by itself)
+is_registered() {
+    [[ -f "${AGENT_DIR}/identity.json" ]] || grep -qi '"authToken"' "${AGENT_DIR}/agent-config.json" 2>/dev/null
+}
+
+# Create agent-config.json, unless there is one
 create_config() {
     local client_id="$1"
     local server_url="$2"
-    local auth_token="$3"
     local config_file="${AGENT_DIR}/agent-config.json"
 
-    # Check if config already exists
     if [[ -f "$config_file" ]]; then
-        warn "agent-config.json already exists at ${config_file}"
-        read -p "Overwrite? (y/N): " -n 1 -r
-        echo
-        if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-            info "Keeping existing config file"
-            return 0
-        fi
+        info "Keeping the config file ${config_file}"
+        return 0
     fi
 
     info "Creating agent-config.json..."
@@ -125,7 +124,6 @@ create_config() {
 {
   "clientId": "${client_id}",
   "serverUrl": "${server_url}",
-  "authToken": "${auth_token}",
   "statsIntervalSec": 60,
   "heartbeatIntervalSec": 20,
   "updateCheckEnabled": true,
@@ -170,6 +168,20 @@ EOF
 
     chmod 600 "$config_file"
     info "agent-config.json created successfully"
+}
+
+# Register the machine with the control plane
+pair_machine() {
+    local client_id="$1"
+    local server_url="$2"
+    local pairing_code="$3"
+
+    # Not on the command line, where other users could see the code
+    if ! printf '%s\n' "$pairing_code" | "${AGENT_DIR}/${BINARY_NAME}" pair "$server_url" \
+        --name "$client_id" --config "${AGENT_DIR}/agent-config.json" --code-file -; then
+        error "The machine isn't registered. Run this script again with a good pairing code."
+        exit 1
+    fi
 }
 
 # Install supervisord config
@@ -289,35 +301,46 @@ main() {
     check_root
     local binary_path=$(check_binary)
 
-    # Get configuration values
     local client_id="${1:-}"
     local server_url="${2:-}"
-    local auth_token="${3:-}"
+    local pairing_code="${3:-}"
 
-    if [[ -z "$client_id" ]]; then
-        read -p "Enter client ID (hostname or identifier): " client_id
+    if is_registered; then
+        info "This machine is set up already. Only the program is updated."
+        if [[ -n "$client_id" ]]; then
+            warn "The client ID, server URL and pairing code are ignored. To register the machine anew, run:"
+            warn "  ${AGENT_DIR}/${BINARY_NAME} pair <server> --replace --config ${AGENT_DIR}/agent-config.json"
+        fi
+        install_supervisord
+        create_agent_dir
+        install_binary "$binary_path"
+    else
+        # Get configuration values
+        if [[ -z "$client_id" ]]; then
+            read -p "Enter client ID (hostname or identifier): " client_id
+        fi
+
+        if [[ -z "$server_url" ]]; then
+            read -p "Enter server URL (e.g., https://example.com:8443/): " server_url
+        fi
+
+        if [[ -z "$pairing_code" ]]; then
+            read -p "Enter pairing code (from the dashboard): " pairing_code
+        fi
+
+        # Validate inputs
+        if [[ -z "$client_id" ]] || [[ -z "$server_url" ]] || [[ -z "$pairing_code" ]]; then
+            error "All configuration values are required"
+            exit 1
+        fi
+
+        # Installation steps
+        install_supervisord
+        create_agent_dir
+        install_binary "$binary_path"
+        create_config "$client_id" "$server_url"
+        pair_machine "$client_id" "$server_url" "$pairing_code"
     fi
-
-    if [[ -z "$server_url" ]]; then
-        read -p "Enter server URL (e.g., https://example.com:8443/): " server_url
-    fi
-
-    if [[ -z "$auth_token" ]]; then
-        read -sp "Enter auth token: " auth_token
-        echo
-    fi
-
-    # Validate inputs
-    if [[ -z "$client_id" ]] || [[ -z "$server_url" ]] || [[ -z "$auth_token" ]]; then
-        error "All configuration values are required"
-        exit 1
-    fi
-
-    # Installation steps
-    install_supervisord
-    create_agent_dir
-    install_binary "$binary_path"
-    create_config "$client_id" "$server_url" "$auth_token"
     setup_ownership
     install_supervisor_config
     restart_supervisord

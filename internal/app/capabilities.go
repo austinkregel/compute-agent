@@ -174,6 +174,28 @@ func (fileCap) Probe(ctx context.Context) capability.Info {
 	return capability.Info{State: capability.StateEnabled, Features: []string{"range", "patch"}}
 }
 
+// reportedCaps are the ones that only tell something about the machine. The others are for
+// commands or for connections to it.
+var reportedCaps = map[string]bool{"battery": true, "thermal": true, "sunshine": true}
+
+// onlyReported leaves a machine that only reports its reportedCaps.
+func onlyReported(c capability.Capability) capability.Capability {
+	if reportedCaps[c.Name()] {
+		return c
+	}
+	return reportingOnlyCap{name: c.Name()}
+}
+
+// reportingOnlyCap takes the place of what a machine that only reports doesn't do.
+type reportingOnlyCap struct{ name string }
+
+func (r reportingOnlyCap) Name() string { return r.name }
+func (reportingOnlyCap) Dynamic() bool  { return false }
+
+func (reportingOnlyCap) Probe(context.Context) capability.Info {
+	return capability.Info{State: capability.StateUnavailable, Detail: "this machine only reports (mode: reporting)"}
+}
+
 // loginCap tells whether a terminal can be opened on the system's login program, so that a
 // client never asks an agent that would open its own shell instead.
 type loginCap struct {

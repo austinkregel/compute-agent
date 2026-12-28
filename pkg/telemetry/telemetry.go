@@ -37,6 +37,9 @@ var (
 	linuxGPUTemperatures          = readLinuxGPUTemps
 	diskPartitions                = disk.Partitions
 	diskUsage                     = disk.Usage
+	onBattery                     = onBatteryImpl
+	sleptSoFar                    = sleptSoFarImpl
+	readSuspendStats              = readSuspendStatsImpl
 )
 
 // Publisher periodically gathers system metrics and ships them over the transport.
@@ -61,6 +64,12 @@ type Publisher struct {
 	// to embed in each stats sample. Wired by agent.New; nil means no registry
 	// is in use (the `capabilities` field is omitted → backward compatible).
 	Capabilities func() map[string]capability.Info
+
+	// SharedSecretPresent, when set, tells whether the secret that all machines used to share
+	// is still on this one, though it isn't used any more.
+	SharedSecretPresent func() bool
+
+	sleep sleepWatch
 
 	warnMu          sync.Mutex
 	lastBatteryWarn time.Time
@@ -161,11 +170,12 @@ func (p *Publisher) Run(ctx context.Context) error {
 	if intervalSec <= 0 {
 		intervalSec = 60
 	}
-	interval := time.Duration(intervalSec) * time.Second
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	pace := newPace(time.Duration(intervalSec)*time.Second, time.Duration(p.cfg.StatsIntervalBatterySec)*time.Second, time.Now())
+	p.sleep.woke() // from here on
+	timer := time.NewTimer(p.nextLook(pace, time.Now()))
+	defer timer.Stop()
 
-	p.log.Info("telemetry loop starting", "intervalSec", intervalSec)
+	p.log.Info("telemetry loop starting", "intervalSec", intervalSec, "intervalBatterySec", p.cfg.StatsIntervalBatterySec)
 
 	// Update checks run on their own cadence (default 12h) and are cached into stats samples.
 	if p.updates != nil {
@@ -180,10 +190,87 @@ func (p *Publisher) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			p.log.Info("telemetry loop exiting", "reason", ctx.Err())
 			return ctx.Err()
-		case <-ticker.C:
-			p.emitSample()
+		case <-timer.C:
+			if p.sleep.woke() {
+				p.log.Info("the machine woke up; sending stats now")
+				p.emitSample()
+				pace.sent(time.Now())
+			} else if pace.due(time.Now()) {
+				p.emitSample()
+			}
+			timer.Reset(p.nextLook(pace, time.Now()))
 		}
 	}
+}
+
+// lookForWakeEvery is how soon it is noticed that the machine slept. Timers stand still while it
+// does, so the one for the next stats would come much later.
+const lookForWakeEvery = 5 * time.Second
+
+func (p *Publisher) nextLook(pace *pace, now time.Time) time.Duration {
+	wait := pace.wait(now)
+	if _, known := sleptSoFar(); known && wait > lookForWakeEvery {
+		wait = lookForWakeEvery
+	}
+	return wait
+}
+
+// pace says when stats are sent: at another interval while the machine runs on battery.
+type pace struct {
+	mains, battery time.Duration
+	last           time.Time // when stats were due last
+	look           time.Time // when to see again what the machine runs on
+	interval       time.Duration
+}
+
+func newPace(mains, battery time.Duration, now time.Time) *pace {
+	if battery <= 0 {
+		battery = mains
+	}
+	p := &pace{mains: mains, battery: battery, last: now}
+	p.see(now)
+	return p
+}
+
+// see looks what the machine runs on. That is done at the shorter interval, so that a change
+// doesn't have to wait for the longer one to end.
+func (p *pace) see(now time.Time) {
+	p.look = now.Add(min(p.mains, p.battery))
+	p.interval = p.mains
+	if p.battery != p.mains && onBattery() {
+		p.interval = p.battery
+	}
+}
+
+func (p *pace) wait(now time.Time) time.Duration {
+	next := p.last.Add(p.interval)
+	if p.look.Before(next) {
+		next = p.look
+	}
+	return max(next.Sub(now), 0)
+}
+
+// due tells whether to send stats now.
+func (p *pace) due(now time.Time) bool {
+	if !now.Before(p.look) {
+		p.see(now)
+	}
+	next := p.last.Add(p.interval)
+	if now.Before(next) {
+		return false
+	}
+	p.last = next
+	if now.Sub(next) >= p.interval {
+		// Far behind, such as after a change to a shorter interval: don't catch up.
+		p.last = now
+	}
+	return true
+}
+
+// sent is for stats out of turn, after the machine woke up. It may run on something else by then.
+func (p *pace) sent(now time.Time) {
+	p.last = now
+	p.see(now)
 }
 
 // EmitNow emits a stats sample immediately (best effort). This is useful on startup so the
@@ -474,6 +561,11 @@ func (p *Publisher) emitSample() {
 		}
 	}
 
+	sample.Sleep = p.sleep.stats()
+	if p.SharedSecretPresent != nil {
+		sample.SharedSecretPresent = p.SharedSecretPresent()
+	}
+
 	if err := p.emitter.Emit("stats", map[string]any{"data": sample}); err != nil {
 		p.log.Debug("skipping stats emit (transport offline)", "error", err)
 	}
@@ -641,6 +733,8 @@ type StatsSample struct {
 	Docker              *docker.DockerStatus       `json:"docker,omitempty"`
 	Direct              *DirectAdvert              `json:"direct,omitempty"`
 	Capabilities        map[string]capability.Info `json:"capabilities,omitempty"`
+	Sleep               *SleepStats                `json:"sleep,omitempty"`
+	SharedSecretPresent bool                       `json:"sharedSecretPresent,omitempty"`
 	Timestamp           string                     `json:"ts"`
 }
 

@@ -20,6 +20,7 @@ import (
 	"nhooyr.io/websocket"
 
 	"github.com/austinkregel/compute-agent/pkg/cmdsig"
+	"github.com/austinkregel/compute-agent/pkg/deviceauth"
 	"github.com/austinkregel/compute-agent/pkg/fileops"
 	"github.com/austinkregel/compute-agent/pkg/logging"
 )
@@ -51,12 +52,33 @@ type Config struct {
 	// MaxClockSkew is the maximum allowed difference between server and agent
 	// clocks for signed command verification. Default: 5 minutes.
 	MaxClockSkew time.Duration
+
+	// Keys, when set, is asked before each connection what the machine proves itself with.
+	// When it gives nil, that is AuthToken.
+	Keys func() *Keys
+	// RevokedRetry is how long to wait before trying again after the server said that this
+	// machine is revoked. Default: 15 minutes.
+	RevokedRetry time.Duration
+
+	// ReportingOnly refuses every command but the ones in reportingCommands.
+	ReportingOnly bool
 }
 
 // Handlers capture callbacks for server-originated events.
 type Handlers struct {
-	Hello           func()
-	Disconnected    func() // the connection has ended; another may follow
+	Hello        func()
+	Disconnected func() // the connection has ended; another may follow
+
+	// Welcomed follows a connection made with the machine's key, once the server has proved
+	// itself, and comes before Hello. DeviceState is a change while connected.
+	Welcomed    func(DeviceState)
+	DeviceState func(DeviceState)
+	// Refused follows an answer of the server that it doesn't take the machine's key.
+	Refused func(revoked bool)
+	// These move a machine from the shared secret to its own key.
+	IdentityOffer    func(IdentityOffer)
+	IdentityAccepted func(deviceauth.Registered)
+
 	AdminRun        func(AdminCommand)
 	ShellStart      func(ShellStart)
 	ShellAttach     func(ShellAttach)
@@ -603,6 +625,12 @@ type Client struct {
 	lastTraffic atomic.Int64
 	helloAcked  atomic.Bool
 
+	// keyed is set while connected with the machine's key, and leave to connect anew.
+	keyed atomic.Bool
+	leave atomic.Bool
+	// tryKey is used by Run alone. See keysToUse.
+	tryKey bool
+
 	// Command signature verification (per-session)
 	verifierMu sync.RWMutex
 	verifier   *cmdsig.Verifier
@@ -642,8 +670,8 @@ func New(cfg Config, log *logging.Logger, handlers Handlers) (*Client, error) {
 	if strings.TrimSpace(cfg.ClientID) == "" {
 		return nil, errors.New("client ID is required")
 	}
-	if strings.TrimSpace(cfg.AuthToken) == "" {
-		return nil, errors.New("auth token is required")
+	if strings.TrimSpace(cfg.AuthToken) == "" && cfg.Keys == nil {
+		return nil, errors.New("auth token or the machine's key is required")
 	}
 	if cfg.SocketPath == "" {
 		cfg.SocketPath = "/ws/agent"
@@ -659,6 +687,9 @@ func New(cfg Config, log *logging.Logger, handlers Handlers) (*Client, error) {
 	}
 	if cfg.PongTimeout == 0 {
 		cfg.PongTimeout = 90 * time.Second
+	}
+	if cfg.RevokedRetry == 0 {
+		cfg.RevokedRetry = 15 * time.Minute
 	}
 
 	// Validate server URL
@@ -702,6 +733,12 @@ func (c *Client) Run(ctx context.Context) error {
 			delay = c.cfg.ReconnectMin
 		} else {
 			delay = nextDelay(delay, c.cfg.ReconnectMax)
+		}
+		if errors.Is(err, ErrRevoked) {
+			waitDelay = c.cfg.RevokedRetry
+			delay = c.cfg.ReconnectMin
+		} else if !c.helloAcked.Load() {
+			c.tryKey = !c.tryKey
 		}
 
 		select {
@@ -749,6 +786,12 @@ func (c *Client) connectOnce(ctx context.Context) error {
 	c.helloAcked.Store(false)
 	c.lastTraffic.Store(0)
 	c.clearVerifier()
+	c.keyed.Store(false)
+	c.leave.Store(false)
+
+	if keys := c.keysToUse(); keys != nil {
+		return c.connectWithKey(ctx, keys)
+	}
 
 	wsURL, err := c.handshakeURL()
 	if err != nil {
@@ -770,12 +813,16 @@ func (c *Client) connectOnce(ctx context.Context) error {
 	c.setConn(conn)
 	c.touchTraffic()
 	c.log.Info("agent websocket connected")
+	return c.serve(ctx, conn)
+}
 
+// serve reads from a connection until it ends.
+func (c *Client) serve(ctx context.Context, conn *websocket.Conn) error {
 	stop := make(chan struct{})
 	defer close(stop)
 	go c.proactivePingLoop(ctx, stop)
 
-	err = c.readLoop(ctx, conn)
+	err := c.readLoop(ctx, conn)
 
 	c.setConn(nil)
 	c.lastTraffic.Store(0)
@@ -803,6 +850,9 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) error {
 		}
 
 		c.dispatchMessage(msg)
+		if c.leave.Load() {
+			return nil
+		}
 	}
 }
 
@@ -810,6 +860,11 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) error {
 func (c *Client) dispatchMessage(msg Message) {
 	switch msg.Event {
 	case "hello_ack":
+		// The nonce of a session with the machine's key was signed, and is never replaced.
+		if c.keyed.Load() {
+			c.log.Warn("ignoring a second hello_ack")
+			return
+		}
 		var payload HelloAckPayload
 		if err := json.Unmarshal(msg.Data, &payload); err != nil {
 			c.log.Error("failed to unmarshal hello_ack", "error", err)
@@ -1024,6 +1079,15 @@ func (c *Client) dispatchSignedCommand(event string, payload json.RawMessage) {
 		c.log.Info("executing signed command", "event", event, "actor", actor)
 	}
 
+	if c.cfg.ReportingOnly && !reportingCommands[event] {
+		c.log.Warn("refusing command: this machine only reports", "event", event)
+		_ = c.Emit("command_rejected", map[string]any{
+			"event": event,
+			"error": "reporting_only",
+		})
+		return
+	}
+
 	if reqCap, scoped := commandCapability[event]; scoped {
 		if c.CapabilityGate == nil || !c.CapabilityGate(reqCap) {
 			c.log.Warn("refusing capability-scoped command", "event", event, "capability", reqCap)
@@ -1036,6 +1100,36 @@ func (c *Client) dispatchSignedCommand(event string, payload json.RawMessage) {
 	}
 
 	switch event {
+	case "device_state":
+		var msg DeviceState
+		if err := json.Unmarshal(payload, &msg); err != nil {
+			c.log.Error("failed to unmarshal device_state payload", "error", err)
+			return
+		}
+		if c.handlers.DeviceState != nil {
+			c.handlers.DeviceState(msg)
+		}
+
+	case "identity_offer":
+		var msg IdentityOffer
+		if err := json.Unmarshal(payload, &msg); err != nil {
+			c.log.Error("failed to unmarshal identity_offer payload", "error", err)
+			return
+		}
+		if c.handlers.IdentityOffer != nil && c.withSharedSecret(event) {
+			c.handlers.IdentityOffer(msg)
+		}
+
+	case "identity_accepted":
+		var msg deviceauth.Registered
+		if err := json.Unmarshal(payload, &msg); err != nil {
+			c.log.Error("failed to unmarshal identity_accepted payload", "error", err)
+			return
+		}
+		if c.handlers.IdentityAccepted != nil && c.withSharedSecret(event) {
+			c.handlers.IdentityAccepted(msg)
+		}
+
 	case "admin_run":
 		var msg AdminCommand
 		if err := json.Unmarshal(payload, &msg); err != nil {

@@ -4,7 +4,8 @@ The Go agent that runs on managed machines. It keeps an outbound WebSocket conne
 
 ## Features
 
-- Outbound WebSocket connection to `/ws/agent`, authenticated with HMAC (`clientId`, `ts`, `sig`). Commands from the control plane are signed, and signature verification cannot be disabled.
+- Outbound WebSocket connection to `/ws/agent`. Each machine has a key of its own that an administrator approves (see [Registering a machine](#registering-a-machine)). Commands from the control plane are signed, and signature verification cannot be disabled.
+- A [reporting mode](#reporting-mode) for machines that only send metrics.
 - Telemetry: CPU, memory, load, disks, network, battery, thermal, and OS update status.
 - Remote shell (PTY on Unix, pipes on Windows) and allow-listed command execution.
 - Login terminals on Linux and macOS that keep running when the agent, its supervisor, Docker or the control plane restarts (see [Login terminals](#login-terminals)).
@@ -123,13 +124,12 @@ No additional runtime requirements (WebKit is included with macOS).
 
 ## Configuration
 
-The agent reads a JSON config file: `./agent-config.json` by default, or the path given by `--config` or `CLIENT_CONFIG_PATH`. `clientId`, `serverUrl` and `authToken` are required. Everything else has a default.
+The agent reads a JSON config file: `./agent-config.json` by default, or the path given by `--config` or `CLIENT_CONFIG_PATH`. `clientId` and `serverUrl` are required, and `compute-agent pair` writes them. Everything else has a default.
 
 ```json
 {
   "clientId": "your-computer-hostname",
   "serverUrl": "wss://example.com:8443",
-  "authToken": "shared-secret",
   "statsIntervalSec": 60,
   "admin": {
     "enableShell": true,
@@ -155,8 +155,12 @@ The agent always connects to `transport.path` (default `/ws/agent`), replacing a
 
 | Section | Purpose (defaults) |
 | --- | --- |
+| `identityFile` | This machine's key (`identity.json`). A relative path counts from the config file's folder |
+| `mode` | `full`, or `reporting` for [metrics only](#reporting-mode) (`full`) |
+| `authToken` | Only for machines from before they had keys, see [Machines with the shared secret](#machines-with-the-shared-secret) |
 | `statsIntervalSec`, `heartbeatIntervalSec`, `pongTimeoutSec` | Timing (`60`, `20`, `90`) |
-| `updateCheckEnabled`, `updateCheckIntervalHours` | OS update checks (`true`, `12`) |
+| `statsIntervalBatterySec` | Used instead of `statsIntervalSec` while the machine runs on battery; `0` is the same interval (`0`). Known on Linux, Windows and Android |
+| `updateCheckEnabled`, `updateCheckIntervalHours` | OS update checks (`true`, `12`). In reporting mode the interval is also that of looking for a newer agent |
 | `admin` | Command execution and shell guards; shell is off and the allow list is empty, which denies everything. See [`ADMIN_REQUIREMENTS.md`](ADMIN_REQUIREMENTS.md) |
 | `transport` | `path`, `skipTlsVerify`, `maxClockSkewSec` (`/ws/agent`, `false`, `300`) |
 | `logging` | `file`, `level` (`./agent.log`, `info`) |
@@ -176,8 +180,10 @@ Environment overrides:
 
 | Variable | Effect |
 | --- | --- |
-| `CLIENT_ID`, `SERVER_URL`, `AUTH_TOKEN` | override identity and endpoint |
-| `STATS_INTERVAL_SEC`, `HEARTBEAT_INTERVAL_SEC`, `PONG_TIMEOUT_SEC` | runtime tuning |
+| `CLIENT_ID`, `SERVER_URL` | override the name and the endpoint. The name has to stay the one the machine is registered with |
+| `AUTH_TOKEN` | the [shared secret](#machines-with-the-shared-secret) |
+| `AGENT_IDENTITY_FILE`, `AGENT_MODE` | override `identityFile` and `mode` |
+| `STATS_INTERVAL_SEC`, `STATS_INTERVAL_BATTERY_SEC`, `HEARTBEAT_INTERVAL_SEC`, `PONG_TIMEOUT_SEC` | runtime tuning |
 | `UPDATE_CHECK_ENABLED`, `UPDATE_CHECK_INTERVAL_HOURS` | OS update check tuning |
 | `ADMIN_ALLOWED_COMMANDS` | comma-separated allow list |
 | `AGENT_SKIP_TLS_VERIFY` | `true/false` to bypass TLS verification (dev only) |
@@ -187,6 +193,78 @@ Environment overrides:
 | `OHM_PORT` | override OpenHardwareMonitor HTTP port (Windows thermal) |
 | `LOG_FILE` | log file path; takes precedence over `logging.file` |
 | `CLIENT_CONFIG_PATH` | alternate config path (also `--config`) |
+
+## Registering a machine
+
+Get a pairing code in the dashboard. It works once, for 10 minutes. Then run:
+
+```bash
+compute-agent pair https://example.com:8443 --config /etc/compute-agent/config.json
+```
+
+It asks for the code, makes a key that never leaves the machine, registers it, stores it with the
+server's key in `identity.json`, and sets `clientId` and `serverUrl` in the config, which it creates
+if it isn't there. Other settings stay. It shows a check number: an administrator compares it
+with the one in the dashboard and approves the machine. Until then it only sends metrics. Start
+or restart the agent afterwards. [`docs/DEVICE-IDENTITY.md`](docs/DEVICE-IDENTITY.md) has the protocol.
+
+| `compute-agent pair <server> [code]` | |
+| --- | --- |
+| `<server>` | The control plane's address. It has to be https, except on this machine itself. A path is ignored |
+| `[code]` | The code. Other users of the machine can see it there while the command runs |
+| `--code-file PATH` | Reads the code from a file, or with `-` from stdin |
+| `--name N` | What the machine is called. Default: `clientId` from the config, or else the host name, with a dash for what a name can't have |
+| `--config PATH` | The config file, as for the agent |
+| `--replace` | Makes a new key although the machine has one. The old one stays if the server refuses. The server refuses a name it knows, so remove the machine there first or choose another name |
+| `--json` | Prints `{"clientId","checkNumber","state"}` on stdout, or `{"error","message"}` when it fails; everything else goes to stderr |
+
+`compute-agent identity [--json] [--config PATH]` shows the name, the key's fingerprint, the check
+number and whether the machine is registered: `{"clientId","fingerprint","checkNumber","registered"}`.
+Nothing in it is secret.
+
+Both exit with:
+
+| Code | Meaning | `error` with `--json` |
+| --- | --- | --- |
+| 0 | Done | |
+| 1 | Something on this machine is in the way: it is registered already, a file can't be written, the identity is damaged, or that is no code | `local` |
+| 2 | Wrong arguments | `usage` |
+| 3 | The server refuses | its own word (`bad_code`, `bad_request`, `name_taken`, `rate_limited`), `http_<status>` without one, or `bad_answer` |
+| 4 | The server couldn't be reached or didn't answer. If the dashboard lists the machine all the same, remove it there | `unreachable` |
+
+`identity.json` is the machine's identity: whoever copies it can pose as the machine. The agent
+refuses to start when others can read it (on Windows, the folder's access list has to see to that)
+or when it is damaged, and never makes a new one in its place by itself.
+
+`state.json`, beside it, has the last thing that the server said about this machine, for other
+programs: `{"clientId","state","scope","at"}`, with the time in milliseconds of when it became
+that. It doesn't say whether the agent is connected. `state` is one of:
+
+- `pending`: waits for approval.
+- `approved`, with `scope` `reporting` or `full`.
+- `revoked`: the agent tries again every 15 minutes.
+- `unknown`: the server refused the key three times in a row, so it doesn't know the machine any
+  more. Pair it again.
+
+### Machines with the shared secret
+
+Agents from before this have `authToken`, one secret for all machines. Such an agent still
+connects with it, gets its own key registered on that connection, takes `authToken` out of the
+config and never uses it again. Nothing has to be typed; an administrator approves the machine
+once. The check number is in the log, and `compute-agent identity` shows it. If the connection
+was lost at just the wrong moment it isn't known, and the fingerprint is there to compare.
+
+If the config can't be written, or the secret comes from `AUTH_TOKEN`, the agent logs an error at
+each start and says `sharedSecretPresent` in its stats: take the secret out by hand. A machine in
+reporting mode refuses the server's offer as it does other commands, so run `compute-agent pair` there.
+
+### Reporting mode
+
+With `"mode": "reporting"` the agent sends its stats and nothing else, whatever the server says. It
+refuses every command but `device_state` and `agent_update`, and doesn't start direct mode, kiosk,
+telephony, login terminals or the watching of containers. The capabilities say so. The server can
+only say when to look for an update, not which one: the agent takes the newest release of this
+repository, if it is newer. It also looks by itself, every `updateCheckIntervalHours`.
 
 ### Direct mode
 
@@ -216,6 +294,14 @@ Notes:
 - These checks are **best-effort** and may require appropriate permissions / services enabled (especially on Windows/macOS).
 - The dashboard can request an immediate refresh via the “Check now” button; otherwise the agent refreshes about every 12 hours by default.
 
+## Sleep
+
+On Linux, `stats.sleep` says how the machine sleeps (suspend) since it started: `count`, `failed`,
+`lastHardwareSleepUs`, `totalHardwareSleepUs` and `lastSleptUs`, all times in microseconds. The first
+four come from `/sys/power/suspend_stats`; the two about hardware are left out where the kernel
+doesn't have them. `lastSleptUs` is how long the last sleep was that the agent ran through. Within
+about 5 seconds of waking up the agent sends its stats, without waiting for the interval.
+
 ## Running
 
 ```
@@ -226,7 +312,7 @@ The binary logs to stdout and to the file configured via `logging.file`, which r
 
 ### Linux (supervisord)
 
-`sudo ./install.sh [client-id] [server-url] [auth-token]` installs supervisord, copies the binary (from `./dist/compute-agent` or `./compute-agent`) to `/opt/agent`, writes a config, and starts the program. [`compute-agent.supervisord.conf`](compute-agent.supervisord.conf) is the equivalent supervisor program file for manual installs.
+`sudo ./install.sh [client-id] [server-url] [pairing-code]` installs supervisord, copies the binary (from `./dist/compute-agent` or `./compute-agent`) to `/opt/agent`, writes a config, [registers the machine](#registering-a-machine), and starts the program. It asks for what isn't given. On a machine that is set up already it only updates the program: config and identity stay. [`compute-agent.supervisord.conf`](compute-agent.supervisord.conf) is the equivalent supervisor program file for manual installs.
 
 The config it writes turns the shell on and leaves `admin.allowedCommands` empty, so list the commands you want `admin_run` to accept.
 
@@ -362,10 +448,16 @@ docker run -d --name compute-agent --restart unless-stopped \
   --network host --pid host \
   -v compute-agent-data:/data \
   -e SERVER_URL=wss://your-server/ws/agent \
-  -e AUTH_TOKEN=your-token \
+  -e PAIRING_CODE=code-from-the-dashboard \
   -e CLIENT_ID=your-machine \
   ghcr.io/austinkregel/compute-agent:latest
 ```
+
+The container registers itself with the code at its first start and prints the check number that an
+administrator compares. The machine's key is then in the `/data` volume, so keep that. The code
+isn't needed any more; one that is still set does nothing. `docker run -it --rm -v
+compute-agent-data:/data ghcr.io/austinkregel/compute-agent pair wss://your-server` asks for the
+code instead.
 
 `--network host` and `--pid host` are what make the reported telemetry describe
 the *host* rather than the container. `CLIENT_ID` should be set explicitly:
@@ -388,13 +480,18 @@ A ready-made compose file lives at [`docker/compose.yaml`](docker/compose.yaml).
 A config the entrypoint generated is marked with a sibling `.generated` file, so
 changing an environment variable and restarting re-renders it, while a config
 you mounted yourself is never overwritten. Whichever source wins, the agent's
-own environment overrides (`SERVER_URL`, `AUTH_TOKEN`, `CLIENT_ID`,
+own environment overrides (`SERVER_URL`, `CLIENT_ID`,
 `STATS_INTERVAL_SEC`, … — see `applyEnvOverrides` in `pkg/config/config.go`)
 still apply on top.
 
 ### Environment variables
 
-`SERVER_URL` and `AUTH_TOKEN` are required. Beyond the ones the agent itself
+`SERVER_URL` is required, and `PAIRING_CODE` until the machine has an identity in `/data`. A
+container from before [machines had keys](#machines-with-the-shared-secret) keeps working with
+`AUTH_TOKEN`, moves off it by itself, and complains until you take the variable away (in the
+Home Assistant add-on, `auth_token`). `PAIRING_CODE` is only used with the last source above and with
+the add-on's options (`pairing_code`); with a config of your own, use `pair` as above. Take an
+`authToken` out of `AGENT_CONFIG_JSON` yourself. Beyond the ones the agent itself
 reads, the entrypoint understands `LOG_LEVEL`, `TRANSPORT_PATH`,
 `MAX_CLOCK_SKEW_SEC`, `ENABLE_SHELL`, `SHELL_IDLE_TIMEOUT_SEC`,
 `ADMIN_ALLOWED_CWDS`, `ADMIN_MAX_CONCURRENT`, `ADMIN_DEFAULT_TIMEOUT_SEC`,
@@ -500,4 +597,8 @@ It can also switch the agent between the headless and kiosk variants. The status
 
 A release build checks GitHub for a newer release each time it connects to the control plane, and installs it. Builds with `dev` in the version skip this check. The control plane can also ask an agent to update or to switch variants; its `/github-version-release` webhook, which the release workflow can notify, sends that request to every connected agent.
 
-Either way the agent downloads the latest release for its platform, checks it against `checksums.txt` when the release has one, swaps the binary and restarts. It needs write access to its own binary and install directory.
+Either way the agent downloads the latest release for its platform, checks it against the release's `checksums.txt`, swaps the binary and restarts. A release without that file is refused. It needs write access to its own binary and install directory.
+
+## Licence
+
+[MIT](LICENSE)
