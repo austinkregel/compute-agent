@@ -91,7 +91,8 @@ func FindLogin(goos string, euid int, lookPath func(string) (string, error)) (st
 	if goos != "linux" && goos != "darwin" {
 		return "", fmt.Errorf("login terminals are not available on %s", goos)
 	}
-	if euid != 0 {
+	// Apple's login is setuid root, so it has the rights it needs whoever starts it.
+	if euid != 0 && goos != "darwin" {
 		return "", errors.New("login terminals need the agent to run as root")
 	}
 	path, err := lookPath("login")

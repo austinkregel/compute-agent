@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -503,6 +505,8 @@ func TestFindLogin(t *testing.T) {
 		{"linux", 0, found, ""},
 		{"darwin", 0, found, ""},
 		{"linux", 1000, found, "run as root"},
+		{"darwin", 501, found, ""},
+		{"darwin", 501, missing, "not found"},
 		{"linux", 0, missing, "not found"},
 		{"windows", 0, found, "not available on windows"},
 		{"android", 0, found, "not available on android"},
@@ -511,5 +515,42 @@ func TestFindLogin(t *testing.T) {
 		if tt.want == "" && (err != nil || path != "/bin/login") || tt.want != "" && (err == nil || !strings.Contains(err.Error(), tt.want)) {
 			t.Errorf("%s as %d: %q, %v", tt.goos, tt.euid, path, err)
 		}
+	}
+}
+
+func TestSettle(t *testing.T) {
+	account := func(name, home string) func() (*user.User, error) {
+		return func() (*user.User, error) { return &user.User{Username: name, HomeDir: home}, nil }
+	}
+	never := func() (*user.User, error) {
+		t.Error("asked for the account")
+		return nil, errors.New("asked")
+	}
+	unknown := func() (*user.User, error) { return nil, errors.New("no such user") }
+	for name, tt := range map[string]struct {
+		goos     string
+		euid     int
+		current  func() (*user.User, error)
+		dir      string
+		accounts []string
+		want     string // part of the error; empty when there is none
+	}{
+		"linux as root":       {"linux", 0, never, "/run/compute-agent/terminals", []string{"root"}, ""},
+		"macOS as root":       {"darwin", 0, never, "/var/run/compute-agent/terminals", []string{"root"}, ""},
+		"macOS as an account": {"darwin", 501, account("ada", "/Users/ada"), "/Users/ada/.compute-agent/terminals", []string{"ada"}, ""},
+		"no account":          {"darwin", 501, unknown, "", nil, "no such user"},
+		"no home":             {"darwin", 501, account("ada", ""), "", nil, "home directory"},
+		"an option":           {"darwin", 501, account("-f", "/Users/ada"), "", nil, "own account"},
+		"a long home":         {"darwin", 501, account("ada", "/Users/"+strings.Repeat("a", 60)), "", nil, "too long"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, accounts, err := settle(tt.goos, tt.euid, []string{"root"}, tt.current)
+			if dir != tt.dir || !slices.Equal(accounts, tt.accounts) {
+				t.Errorf("got %q, %q", dir, accounts)
+			}
+			if tt.want == "" && err != nil || tt.want != "" && (err == nil || !strings.Contains(err.Error(), tt.want)) {
+				t.Errorf("error = %v, want %q", err, tt.want)
+			}
+		})
 	}
 }

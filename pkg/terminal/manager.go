@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -49,22 +50,57 @@ type attachment struct {
 	sendMu sync.Mutex
 }
 
-// NewManager returns a manager for the terminals in the machine's run directory, which is
-// emptied when the machine starts, as their keepers are. It opens the passwordless accounts
-// without their password.
+// NewManager returns a manager for this machine's terminals. It opens the passwordless
+// accounts without their password, as far as the agent has the rights to: see settle.
 func NewManager(enabled bool, passwordless []string, callbacks Callbacks) *Manager {
-	dir := "/run/compute-agent/terminals"
-	if runtime.GOOS == "darwin" {
-		dir = "/var/run/compute-agent/terminals"
-	}
+	dir, accounts, settleErr := settle(runtime.GOOS, os.Geteuid(), passwordless, user.Current)
 	m := newManager(dir, callbacks, func() (string, error) {
 		if !enabled {
 			return "", errors.New("login terminals disabled by config")
 		}
-		return FindLogin(runtime.GOOS, os.Geteuid(), exec.LookPath)
+		login, err := FindLogin(runtime.GOOS, os.Geteuid(), exec.LookPath)
+		if err != nil {
+			return "", err
+		}
+		return login, settleErr
 	})
-	m.passwordless = passwordless
+	m.passwordless = accounts
 	return m
+}
+
+// maxSocketPath is the longest path a socket can have on macOS, where sun_path is 104 bytes
+// with the zero at its end.
+const maxSocketPath = 103
+
+// settle returns where the sockets of the terminals are, and which accounts open without
+// their password.
+//
+// As root that is the machine's run directory, which is emptied when the machine starts, as
+// the keepers are, and the accounts the config names. Without root, which only works on
+// macOS, it is a directory in the home of the agent's own account. login then lets nobody but
+// that account in without a password. The agent's own shell already gives the same access.
+func settle(goos string, euid int, configured []string, current func() (*user.User, error)) (string, []string, error) {
+	if goos != "darwin" {
+		return "/run/compute-agent/terminals", configured, nil
+	}
+	if euid == 0 {
+		return "/var/run/compute-agent/terminals", configured, nil
+	}
+	own, err := current()
+	if err != nil {
+		return "", nil, fmt.Errorf("login terminals need to know the agent's own account: %w", err)
+	}
+	if err := CheckAccount(own.Username); err != nil {
+		return "", nil, fmt.Errorf("the agent's own account: %w", err)
+	}
+	if !filepath.IsAbs(own.HomeDir) {
+		return "", nil, fmt.Errorf("login terminals need a home directory for %s", own.Username)
+	}
+	dir := filepath.Join(own.HomeDir, ".compute-agent", "terminals")
+	if n := len(socketPath(dir, strings.Repeat("0", 36))); n > maxSocketPath {
+		return "", nil, fmt.Errorf("%s is too long a path for the sockets of login terminals", dir)
+	}
+	return dir, []string{own.Username}, nil
 }
 
 func newManager(dir string, callbacks Callbacks, findLogin func() (string, error)) *Manager {
@@ -81,6 +117,9 @@ func (m *Manager) Available() error {
 func (m *Manager) Passwordless(account string) bool {
 	return slices.Contains(m.passwordless, account)
 }
+
+// PasswordlessAccounts returns the accounts that are opened without their password.
+func (m *Manager) PasswordlessAccounts() []string { return slices.Clone(m.passwordless) }
 
 // Open starts a terminal on the system's login program and attaches to it. login asks for
 // the password and opens the account's session. Only for the passwordless accounts does the

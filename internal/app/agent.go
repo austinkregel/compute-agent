@@ -247,7 +247,7 @@ func New(cfg *config.Config, log *logging.Logger) (*Agent, error) {
 	agent.caps.Register(batteryCap{})
 	agent.caps.Register(thermalCap{})
 	agent.caps.Register(fileCap{})
-	agent.caps.Register(loginCap{available: agent.terminals.Available, passwordless: cfg.Shell.Passwordless})
+	agent.caps.Register(loginCap{available: agent.terminals.Available, passwordless: agent.terminals.PasswordlessAccounts()})
 	agent.caps.Register(newSunshineCap(cfg.ServerURL))
 
 	// Wire the Android companion app bridge if enabled (phone-class agents only).
