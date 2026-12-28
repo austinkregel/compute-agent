@@ -23,8 +23,6 @@ services:
       # Rendered config, agent log, and identity.json, the key that this machine
       # is known by. Without this volume it has to be paired again each time.
       - compute-agent-data:/data
-      # Optional: Docker/Swarm inventory. Read-only; the agent never writes here.
-      - /var/run/docker.sock:/var/run/docker.sock:ro
       # Optional: host filesystem for directory browsing. Mounting
       # it also widens the agent's default file roots to include /host.
       # - /:/host:ro

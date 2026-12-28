@@ -21,7 +21,6 @@ import (
 
 	"github.com/austinkregel/compute-agent/pkg/capability"
 	"github.com/austinkregel/compute-agent/pkg/config"
-	"github.com/austinkregel/compute-agent/pkg/docker"
 	"github.com/austinkregel/compute-agent/pkg/logging"
 	"github.com/austinkregel/compute-agent/pkg/sysalerts"
 	"github.com/austinkregel/compute-agent/pkg/transport"
@@ -44,12 +43,11 @@ var (
 
 // Publisher periodically gathers system metrics and ships them over the transport.
 type Publisher struct {
-	cfg          *config.Config
-	log          *logging.Logger
-	emitter      transport.Emitter
-	updates      *UpdateChecker
-	alerts       *sysalerts.Monitor
-	dockerClient *docker.Client
+	cfg     *config.Config
+	log     *logging.Logger
+	emitter transport.Emitter
+	updates *UpdateChecker
+	alerts  *sysalerts.Monitor
 
 	// OnSample is called with the raw JSON-encoded StatsSample after each collection.
 	// Used by the kiosk subsystem to display live stats on the dashboard view.
@@ -83,15 +81,16 @@ type Publisher struct {
 
 	alertsMu       sync.Mutex
 	lastAlertsScan time.Time
-	cachedAlerts   *sysalerts.AlertSnapshot
 }
 
-// NewPublisher creates a telemetry publisher.
-func NewPublisher(cfg *config.Config, log *logging.Logger, emitter transport.Emitter) *Publisher {
-	p := &Publisher{cfg: cfg, log: log, emitter: emitter}
-	if cfg != nil && cfg.UpdateChecksEnabled() {
-		interval := time.Duration(cfg.UpdateCheckIntervalHours) * time.Hour
-		p.updates = NewUpdateChecker(interval)
+// NewPublisher creates a telemetry publisher. cfg is required, and so is
+// every setting the publisher reads from it: a value it cannot use is refused,
+// naming its key, rather than replaced by a default. CheckConfig makes the same
+// refusals without building anything.
+func NewPublisher(cfg *config.Config, log *logging.Logger, emitter transport.Emitter) (*Publisher, error) {
+	p, err := newPublisher(cfg, log, emitter)
+	if err != nil {
+		return nil, err
 	}
 	// Wire up battery debug logging if logger is available
 	if log != nil {
@@ -99,37 +98,99 @@ func NewPublisher(cfg *config.Config, log *logging.Logger, emitter transport.Emi
 			log.Debug(msg)
 		}
 	}
-	// Initialize OS alerts monitor (Linux only for now)
-	if cfg != nil && cfg.Alerts.Enabled {
-		alertsCfg := sysalerts.MonitorConfig{
-			Enabled:       cfg.Alerts.Enabled,
-			ScanInterval:  cfg.Alerts.ScanIntervalSec,
-			MaxAlerts:     cfg.Alerts.MaxAlerts,
-			LookbackHours: cfg.Alerts.LookbackHours,
-			Categories:    cfg.Alerts.Categories,
+	// Initial scan (a no-op when scanning is disabled).
+	p.alerts.Scan()
+	return p, nil
+}
+
+// CheckConfig refuses what NewPublisher refuses, with the same error, and does
+// nothing else: it scans no logs and changes no package state.
+func CheckConfig(cfg *config.Config) error {
+	_, err := newPublisher(cfg, nil, nil)
+	return err
+}
+
+// newPublisher reads cfg into a Publisher, refusing any setting it cannot use.
+// It has no side effects: what NewPublisher does beyond it (the first alerts
+// scan, the battery debug hook) is left to NewPublisher, so that CheckConfig
+// can call it.
+func newPublisher(cfg *config.Config, log *logging.Logger, emitter transport.Emitter) (*Publisher, error) {
+	if cfg == nil {
+		return nil, errors.New("telemetry: config is required")
+	}
+	if cfg.StatsIntervalSec <= 0 {
+		return nil, fmt.Errorf("statsIntervalSec must be greater than 0, got %d", cfg.StatsIntervalSec)
+	}
+	// Run ticks every statsIntervalSec. A value too large for a time.Duration
+	// wraps to one the ticker panics on, after the agent has started.
+	if interval := statsInterval(cfg); interval <= 0 {
+		return nil, fmt.Errorf("statsIntervalSec must be greater than 0, got %s", interval)
+	}
+	// 0 is the same interval as on mains.
+	if interval := batteryStatsInterval(cfg); interval < 0 {
+		return nil, fmt.Errorf("statsIntervalBatterySec must not be negative, got %s", interval)
+	}
+	if cfg.Alerts.ScanIntervalSec <= 0 {
+		return nil, fmt.Errorf("alerts.scanIntervalSec must be greater than 0, got %d", cfg.Alerts.ScanIntervalSec)
+	}
+	if cfg.OpenHardwareMonitorPort < 1 || cfg.OpenHardwareMonitorPort > 65535 {
+		return nil, fmt.Errorf("openHardwareMonitorPort must be a port number (1-65535), got %d", cfg.OpenHardwareMonitorPort)
+	}
+	if cfg.UpdateCheckEnabled == nil {
+		return nil, errors.New("updateCheckEnabled must be set")
+	}
+	p := &Publisher{cfg: cfg, log: log, emitter: emitter}
+	if *cfg.UpdateCheckEnabled {
+		updates, err := NewUpdateChecker(time.Duration(cfg.UpdateCheckIntervalHours) * time.Hour)
+		if err != nil {
+			return nil, err
 		}
-		p.alerts = sysalerts.NewMonitor(alertsCfg, log)
-		// Do an initial scan
-		p.alerts.Scan()
+		p.updates = updates
 	}
-	return p
+	// The alerts monitor always exists, so the agent can raise alerts about
+	// itself (SetAlertCondition) at any time. alerts.enabled and
+	// alerts.categories decide what it reports, raised or scanned; it scans
+	// the system logs on Linux only.
+	alertsCfg := sysalerts.MonitorConfig{
+		Enabled:       cfg.Alerts.Enabled,
+		MaxAlerts:     cfg.Alerts.MaxAlerts,
+		LookbackHours: cfg.Alerts.LookbackHours,
+		// Not a config key: the length sysalerts cuts messages to.
+		MaxMessageLen: sysalerts.DefaultConfig().MaxMessageLen,
+		Categories:    cfg.Alerts.Categories,
+	}
+	var alertsLog sysalerts.Logger
+	if log != nil {
+		alertsLog = log
+	}
+	alerts, err := sysalerts.NewMonitor(alertsCfg, alertsLog)
+	if err != nil {
+		return nil, err
+	}
+	p.alerts = alerts
+	return p, nil
 }
 
-// SetDockerClient wires a Docker client for inclusion in telemetry.
-// Pass nil if Docker is disabled or unavailable.
-func (p *Publisher) SetDockerClient(c *docker.Client) {
-	if p == nil {
-		return
-	}
-	p.dockerClient = c
+// statsInterval is how often Run emits a sample.
+func statsInterval(cfg *config.Config) time.Duration {
+	return time.Duration(cfg.StatsIntervalSec) * time.Second
 }
 
-// DockerClient returns the Docker client (may be nil).
-func (p *Publisher) DockerClient() *docker.Client {
-	if p == nil {
-		return nil
-	}
-	return p.dockerClient
+func batteryStatsInterval(cfg *config.Config) time.Duration {
+	return time.Duration(cfg.StatsIntervalBatterySec) * time.Second
+}
+
+// SetAlertCondition raises an alert about a condition the agent found in
+// itself. It is part of every stats sample from then on that alerts.enabled
+// and alerts.categories allow; see sysalerts.Monitor.SetCondition.
+func (p *Publisher) SetAlertCondition(severity, category, message string) sysalerts.Alert {
+	return p.alerts.SetCondition(severity, category, message)
+}
+
+// ClearAlertCondition withdraws an alert raised with SetAlertCondition, by
+// the ID it returned, once the condition no longer holds.
+func (p *Publisher) ClearAlertCondition(id string) {
+	p.alerts.ClearCondition(id)
 }
 
 // BatterySupported reports whether this platform has a battery telemetry
@@ -167,17 +228,14 @@ func CollectThermalSample() ([]ThermalSensor, error) {
 // Run blocks, emitting stats until context cancellation.
 func (p *Publisher) Run(ctx context.Context) error {
 	intervalSec := p.cfg.StatsIntervalSec
-	if intervalSec <= 0 {
-		intervalSec = 60
-	}
-	pace := newPace(time.Duration(intervalSec)*time.Second, time.Duration(p.cfg.StatsIntervalBatterySec)*time.Second, time.Now())
+	pace := newPace(statsInterval(p.cfg), batteryStatsInterval(p.cfg), time.Now())
 	p.sleep.woke() // from here on
 	timer := time.NewTimer(p.nextLook(pace, time.Now()))
 	defer timer.Stop()
 
 	p.log.Info("telemetry loop starting", "intervalSec", intervalSec, "intervalBatterySec", p.cfg.StatsIntervalBatterySec)
 
-	// Update checks run on their own cadence (default 12h) and are cached into stats samples.
+	// Update checks run on their own cadence (updateCheckIntervalHours) and are cached into stats samples.
 	if p.updates != nil {
 		go func() {
 			if err := p.updates.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
@@ -377,7 +435,8 @@ func (p *Publisher) emitSample() {
 		}
 	}
 
-	// OS alerts (kernel panics, segfaults, OOM, hardware errors, etc.)
+	// Alerts: OS events (kernel panics, segfaults, OOM, hardware errors, etc.)
+	// and conditions the agent raised about itself.
 	if alerts := p.getAlertsCached(); alerts != nil && len(alerts.Alerts) > 0 {
 		sample.Alerts = alerts
 		if alerts.HasCritical {
@@ -533,16 +592,6 @@ func (p *Publisher) emitSample() {
 		}
 	}
 
-	// Docker/Swarm status
-	if p.dockerClient != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		ds := p.dockerClient.CollectStatus(ctx)
-		cancel()
-		if ds != nil {
-			sample.Docker = ds
-		}
-	}
-
 	// Direct-connection advertisement (only when direct mode is enabled and the
 	// hook is wired in agent.New). Surfaced to the IDE via the control plane's
 	// client_list so it can attempt a P2P connection.
@@ -663,31 +712,27 @@ func (p *Publisher) getServiceHealthCached() *ServiceHealth {
 	return p.cachedServiceHealth
 }
 
-// getAlertsCached returns OS alerts, rescanning periodically based on config.
+// getAlertsCached returns the alert snapshot, rescanning the system logs
+// every alerts.scanIntervalSec.
 func (p *Publisher) getAlertsCached() *sysalerts.AlertSnapshot {
 	if p.alerts == nil {
 		return nil
 	}
 
-	// Default scan interval is 5 minutes; use config if available
-	scanInterval := 5 * time.Minute
-	if p.cfg != nil && p.cfg.Alerts.ScanIntervalSec > 0 {
-		scanInterval = time.Duration(p.cfg.Alerts.ScanIntervalSec) * time.Second
-	}
+	// alerts.scanIntervalSec; NewPublisher refused a value of 0 or less.
+	scanInterval := time.Duration(p.cfg.Alerts.ScanIntervalSec) * time.Second
 
 	p.alertsMu.Lock()
 	defer p.alertsMu.Unlock()
 
 	now := time.Now()
-	if !p.lastAlertsScan.IsZero() && now.Sub(p.lastAlertsScan) < scanInterval {
-		return p.cachedAlerts
+	if p.lastAlertsScan.IsZero() || now.Sub(p.lastAlertsScan) >= scanInterval {
+		p.lastAlertsScan = now
+		p.alerts.Scan()
 	}
-	p.lastAlertsScan = now
-
-	// Run a fresh scan
-	p.alerts.Scan()
-	p.cachedAlerts = p.alerts.Snapshot()
-	return p.cachedAlerts
+	// Only the scan is rate-limited. The snapshot is taken every time, so an
+	// alert the agent raises between scans is in the next sample.
+	return p.alerts.Snapshot()
 }
 
 func (p *Publisher) rateLimitedWarn(last *time.Time, every time.Duration, msg string, args ...any) {
@@ -730,7 +775,6 @@ type StatsSample struct {
 	ServiceHealth       *ServiceHealth             `json:"serviceHealth,omitempty"`
 	TimeSyncStatus      string                     `json:"timeSyncStatus,omitempty"`
 	Alerts              *sysalerts.AlertSnapshot   `json:"alerts,omitempty"`
-	Docker              *docker.DockerStatus       `json:"docker,omitempty"`
 	Direct              *DirectAdvert              `json:"direct,omitempty"`
 	Capabilities        map[string]capability.Info `json:"capabilities,omitempty"`
 	Sleep               *SleepStats                `json:"sleep,omitempty"`

@@ -40,7 +40,7 @@ func TestLoad_ValidFile(t *testing.T) {
 		AuthToken: "secret-token",
 	}
 
-	data, err := json.Marshal(cfg)
+	data, err := identityFile(cfg)
 	if err != nil {
 		t.Fatalf("marshal config: %v", err)
 	}
@@ -96,7 +96,7 @@ func TestLoad_EnvOverrides(t *testing.T) {
 		AuthToken: "file-token",
 	}
 
-	data, err := json.Marshal(cfg)
+	data, err := identityFile(cfg)
 	if err != nil {
 		t.Fatalf("marshal config: %v", err)
 	}
@@ -179,62 +179,62 @@ func TestValidate_RequiredFields(t *testing.T) {
 	}{
 		{
 			name: "valid config",
-			cfg: &Config{
+			cfg: withDefaults(Config{
 				ClientID:  "test",
 				ServerURL: "https://example.com",
 				AuthToken: "token",
-			},
+			}),
 			wantErr: false,
 		},
 		{
 			name: "missing clientId",
-			cfg: &Config{
+			cfg: withDefaults(Config{
 				ServerURL: "https://example.com",
 				AuthToken: "token",
-			},
+			}),
 			wantErr: true,
 		},
 		{
 			name: "missing serverUrl",
-			cfg: &Config{
+			cfg: withDefaults(Config{
 				ClientID:  "test",
 				AuthToken: "token",
-			},
+			}),
 			wantErr: true,
 		},
 		{
 			name: "missing authToken",
-			cfg: &Config{
+			cfg: withDefaults(Config{
 				ClientID:  "test",
 				ServerURL: "https://example.com",
-			},
+			}),
 			wantErr: true,
 		},
 		{
 			name: "whitespace clientId",
-			cfg: &Config{
+			cfg: withDefaults(Config{
 				ClientID:  "   ",
 				ServerURL: "https://example.com",
 				AuthToken: "token",
-			},
+			}),
 			wantErr: true,
 		},
 		{
 			name: "whitespace serverUrl",
-			cfg: &Config{
+			cfg: withDefaults(Config{
 				ClientID:  "test",
 				ServerURL: "   ",
 				AuthToken: "token",
-			},
+			}),
 			wantErr: true,
 		},
 		{
 			name: "whitespace authToken",
-			cfg: &Config{
+			cfg: withDefaults(Config{
 				ClientID:  "test",
 				ServerURL: "https://example.com",
 				AuthToken: "   ",
-			},
+			}),
 			wantErr: true,
 		},
 	}
@@ -279,10 +279,6 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Logging.Level != "info" {
 		t.Errorf("expected default Logging.Level 'info', got %q", cfg.Logging.Level)
 	}
-	if !cfg.Docker.Enabled {
-		t.Error("expected Docker.Enabled to default to true")
-	}
-
 	if runtime.GOOS == "windows" {
 		if cfg.Shell.Command != "cmd.exe" {
 			t.Errorf("expected Windows shell 'cmd.exe', got %q", cfg.Shell.Command)
@@ -323,10 +319,8 @@ func TestDeepMerge_RespectsExistingValues(t *testing.T) {
 		},
 		"shell": {
 			"command": "/bin/zsh",
-			"args": ["-c"]
-		},
-		"docker": {
-			"enabled": false
+			"args": ["-c"],
+			"login": false
 		}
 	}`
 
@@ -363,8 +357,8 @@ func TestDeepMerge_RespectsExistingValues(t *testing.T) {
 	if cfg.Shell.Command != "/bin/zsh" {
 		t.Errorf("expected Shell.Command to remain '/bin/zsh', got %q", cfg.Shell.Command)
 	}
-	if cfg.Docker.Enabled {
-		t.Error("expected Docker.Enabled to remain false when explicitly set")
+	if cfg.Shell.Login {
+		t.Error("expected Shell.Login to remain false when explicitly set")
 	}
 }
 
@@ -390,9 +384,6 @@ func TestDeepMerge_NewFieldsGetDefaults(t *testing.T) {
 
 	if cfg.StatsIntervalSec != 30 {
 		t.Errorf("expected user-specified StatsIntervalSec 30, got %d", cfg.StatsIntervalSec)
-	}
-	if !cfg.Docker.Enabled {
-		t.Error("expected Docker.Enabled to default to true for old config without docker section")
 	}
 	if cfg.Transport.MaxClockSkewSec != 300 {
 		t.Errorf("expected Transport.MaxClockSkewSec to default to 300, got %d", cfg.Transport.MaxClockSkewSec)
@@ -426,7 +417,7 @@ func TestLoad_WithEnvLogFile(t *testing.T) {
 		AuthToken: "token",
 	}
 
-	data, err := json.Marshal(cfg)
+	data, err := identityFile(cfg)
 	if err != nil {
 		t.Fatalf("marshal config: %v", err)
 	}
@@ -442,32 +433,6 @@ func TestLoad_WithEnvLogFile(t *testing.T) {
 
 	if loaded.Logging.FilePath != "/custom/log/path.log" {
 		t.Errorf("expected Logging.FilePath '/custom/log/path.log', got %q", loaded.Logging.FilePath)
-	}
-}
-
-func TestUpdateChecksEnabled(t *testing.T) {
-	// Nil config defaults to enabled.
-	var nilCfg *Config
-	if !nilCfg.UpdateChecksEnabled() {
-		t.Fatalf("expected nil config to default to enabled")
-	}
-
-	// Nil pointer field defaults to enabled.
-	c := &Config{UpdateCheckEnabled: nil}
-	if !c.UpdateChecksEnabled() {
-		t.Fatalf("expected nil UpdateCheckEnabled to default to enabled")
-	}
-
-	f := false
-	c.UpdateCheckEnabled = &f
-	if c.UpdateChecksEnabled() {
-		t.Fatalf("expected UpdateChecksEnabled=false when UpdateCheckEnabled is false")
-	}
-
-	tr := true
-	c.UpdateCheckEnabled = &tr
-	if !c.UpdateChecksEnabled() {
-		t.Fatalf("expected UpdateChecksEnabled=true when UpdateCheckEnabled is true")
 	}
 }
 
@@ -502,4 +467,21 @@ func TestLoad_Passwordless(t *testing.T) {
 	if got, err := load(t, `{"passwordless": ["grace"]}`); err != nil || !slices.Equal(got, []string{"root", "ada"}) {
 		t.Errorf("from the environment: %q, %v", got, err)
 	}
+}
+
+// identityFile is a config file holding only the identity of cfg, so every
+// other key takes its default.
+func identityFile(cfg *Config) ([]byte, error) {
+	return json.Marshal(map[string]string{
+		"clientId":  cfg.ClientID,
+		"serverUrl": cfg.ServerURL,
+		"authToken": cfg.AuthToken,
+	})
+}
+
+// withDefaults is the default config with the identity of c.
+func withDefaults(c Config) *Config {
+	cfg := defaultConfig()
+	cfg.ClientID, cfg.ServerURL, cfg.AuthToken = c.ClientID, c.ServerURL, c.AuthToken
+	return &cfg
 }

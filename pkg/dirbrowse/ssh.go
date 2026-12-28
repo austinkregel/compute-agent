@@ -258,9 +258,11 @@ func sshAuthMethods() []ssh.AuthMethod {
 	return out
 }
 
+// hostKeyCallback reads dirBrowse.sshHostKeyPolicy. Surrounding space does
+// not matter; any other spelling, empty included, is refused.
 func hostKeyCallback(policy string) (ssh.HostKeyCallback, error) {
 	switch strings.TrimSpace(policy) {
-	case "", "known_hosts":
+	case "known_hosts":
 		kh := defaultKnownHostsPath()
 		if kh == "" {
 			return nil, errors.New("cannot resolve known_hosts path")
@@ -273,7 +275,7 @@ func hostKeyCallback(policy string) (ssh.HostKeyCallback, error) {
 	case "insecure_accept_any":
 		return ssh.InsecureIgnoreHostKey(), nil
 	default:
-		return nil, fmt.Errorf("unsupported sshHostKeyPolicy %q", policy)
+		return nil, fmt.Errorf("dirBrowse.sshHostKeyPolicy: %q is not one of known_hosts, insecure_accept_any", policy)
 	}
 }
 

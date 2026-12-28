@@ -26,7 +26,6 @@ service. Prefer a dedicated account and grant only what a specific feature needs
 - **Host health probes.** `timedatectl show` and `systemctl list-units` are
   read-only D-Bus calls. Linux only.
 - **Shell sessions and command execution**, as the agent's own user.
-- **Crontab.** The agent edits its own user's crontab.
 - **Directory browsing**, local and over SSH/SMB, using the agent user's own
   SSH agent or private keys.
 - **SSH key sync.** Writes to the **agent process's own**
@@ -40,10 +39,9 @@ service. Prefer a dedicated account and grant only what a specific feature needs
 
 | Feature | Requirement | Why |
 |---|---|---|
-| Docker and Swarm | Read/write on the Docker socket — root or the `docker` group | Socket access is effectively root-equivalent on the host |
 | Kernel log alerts | root, `CAP_SYSLOG`, or the `systemd-journal`/`adm` group | `/dev/kmsg` is restricted when `kernel.dmesg_restrict=1`; the `journalctl -k` and `dmesg` fallbacks are restricted the same way |
 | Kiosk as a system service | root, or run as the desktop user | Display autodetection reads another user's `.Xauthority` and scans `/proc/<pid>/environ` for the D-Bus address |
-| Self-update, variant switch | Write access to the install directory and the binary | Writes `<exe>.new` and renames over the running binary |
+| Self-update, variant switch | Write access to the install directory and the binary | Writes `<exe>.new`, runs it with `--check-config` against the agent's config, and only if that passes renames it over the running binary |
 | Direct mode on a port below 1024 | root or `CAP_NET_BIND_SERVICE` | Ordinary bind restriction; there is no default listen address |
 | Login terminals | root on Linux, any account on macOS | The system's `login` needs root, and on macOS it is setuid root. It checks the account's password itself |
 | Windows service install | Administrator | `CreateService` and recovery configuration. See [docs/WINDOWS_SERVICE.md](docs/WINDOWS_SERVICE.md) |
@@ -64,7 +62,9 @@ direct-mode client — share the same guards, applied in order:
 1. **Rate limit.** A fixed window shared across command execution and shell
    starts. Disabled when `admin.rateLimitMax` is 0; rejects with exit code 429.
 2. **Shell metacharacters.** `;`, `|`, `&&`, `||`, backticks, `$`, and newlines
-   are rejected outright, including inside quotes.
+   are rejected outright, including inside quotes. There are no exceptions: the
+   `echo <base64> | base64 -d | crontab -` pipeline that earlier agents applied
+   natively is refused like any other.
 3. **Tokenization.** Quote- and escape-aware, with no variable expansion and no
    globbing.
 4. **Allowlist.** Prefix match on normalized tokens. **An empty allowlist denies
@@ -83,11 +83,19 @@ Two things worth knowing:
 **Signature-based bypass.** If argv[0] is an absolute path to a file with a valid
 adjacent `.minisig` signature from a pinned key, it runs regardless of the
 allowlist. `admin.trustedSigners` holds those keys and ships with one built-in
-default. Set `admin.signatureTrustStrict` to disable the mechanism.
+default, the release key; a list set in the config file, including an empty one,
+replaces it. A key in the compiled-in revocation table is never trusted, and
+migration swaps it for its successor (see
+[Release signing key](README.md#release-signing-key)). Set
+`admin.signatureTrustStrict` to disable the mechanism.
 
-**The token check covers `admin_run` only.** `admin.requireToken` and
-`admin.commandToken` gate that one path. `exec_request`, `shell_start`,
-key sync, and file operations rely entirely on command-signature verification.
+**Every command is authenticated by its signature.** `admin_run`,
+`exec_request`, `shell_start`, key sync and file operations all rely on
+command-signature verification: the transport checks each command's session
+signature, sequence number and timestamp (`pkg/cmdsig`) before any handler
+runs. There is no separate per-request token; `admin.requireToken` and
+`admin.commandToken` were removed, since the control plane never sent one, and
+migration drops them from an existing config.
 
 **Interactive shells are not allowlisted.** `admin.enableShell` is the whole gate;
 the command comes from `shell.command`/`shell.args`. Shell access is an
@@ -123,13 +131,19 @@ running as root.
 | Kiosk layout and content stores | `0600`, in the process working directory |
 | Uploaded files | caller-supplied mode, parent directories `0755` |
 | Updated binaries | `0755` |
+| Its config file, when [migrating](README.md#config-migration) it | the file's own owner, mode and extended attributes (Windows: its access control list), atomic rename; a file that is itself a mount point is written in place, which is not atomic |
 
-The agent changes its own config file only to take out `authToken`, the shared secret of older
-machines, once the machine has a key of its own. Everything else in it stays, and so do its mode
-and owner. `compute-agent pair` also sets `clientId` and `serverUrl`.
+Installers write the config file. The agent rewrites it only to migrate it:
+dropping keys it no longer reads and adding missing defaults, never values from
+the environment. A file without write permission is left alone, and so is one
+the agent cannot replace; either logs an error and raises a `config` alert,
+which `alerts.enabled` and `alerts.categories` govern like any other alert.
 
-In [reporting mode](README.md#reporting-mode) it writes only the identity, the state, the log, and
-an update of itself: the archive in the temp folder, then the binary.
+Once the machine has a key of its own, the agent also takes out `authToken`, the shared secret of
+older machines. `compute-agent pair` does that too, and sets `clientId` and `serverUrl`.
+
+In [reporting mode](README.md#reporting-mode) it writes only the config, the identity, the state,
+the log, and an update of itself: the archive in the temp folder, then the binary.
 
 ## Platform differences
 
@@ -170,8 +184,8 @@ from the read-only native library directory because API 29+ forbids executing
 from an app's writable data directory. Its permissions are ordinary app
 permissions; no rooted device is involved.
 
-The container image runs as root deliberately — it reads host telemetry, executes
-allowlisted commands, and talks to the Docker daemon when the socket is mounted.
+The container image runs as root deliberately — it reads host telemetry and
+executes allowlisted commands.
 
 ## Config reference
 
@@ -184,20 +198,18 @@ Privilege- and safety-relevant settings, with defaults:
 | `admin.enableShell` | `false` | Interactive PTY sessions |
 | `shell.login` | `true` | Login terminals, where `admin.enableShell` is on and the agent runs as root or on macOS |
 | `admin.allowedCommands` | none | **Empty denies everything** |
-| `admin.allowlistMode` | `merge` | `merge` unions local and control-plane lists; `cp-authoritative` takes the pushed list verbatim |
+| `admin.allowlistMode` | `merge` | `merge` unions local and control-plane lists; `cp-authoritative` takes the pushed list verbatim. A pushed list with an entry the agent cannot read is not applied at all, and raises a `config` alert (see [the README](README.md#allowlist-pushed-by-the-control-plane)) |
 | `admin.allowedCwds` | none | **Empty rejects any request naming a cwd** |
 | `admin.maxConcurrent` | `1` | Concurrent commands and shells |
 | `admin.defaultTimeoutSec` | `30` | Per-command timeout |
-| `admin.requireToken` | `false` | Per-request token on `admin_run` only |
 | `admin.rateLimitMax` | `0` | 0 disables rate limiting |
-| `admin.rateLimitWindowSec` | `60` when limiting | Window length |
+| `admin.rateLimitWindowSec` | `60` | Window length; must be above 0 while `rateLimitMax` is set |
 | `admin.trustedSigners` | one built-in key | Signature-based allowlist bypass |
 | `admin.signatureTrustStrict` | `false` | Disables that bypass |
 | `dirBrowse.allowedRoots` | none | Empty is unrestricted for listing |
 | `dirBrowse.sshHostKeyPolicy` | `known_hosts` | Or `insecure_accept_any` |
 | `transport.skipTlsVerify` | `false` | Env `AGENT_SKIP_TLS_VERIFY` |
 | `transport.maxClockSkewSec` | `300` | Command freshness window |
-| `docker.enabled` | `true` | Env `AGENT_DOCKER_ENABLED` |
 | `directMode.enabled` | `false` | Inbound listener; refuses to start without cert, listen address, and roots |
 
 Note the asymmetry in the "empty means" column: the exec allowlist and
@@ -210,8 +222,8 @@ load as defaults, then the JSON file, then environment overrides:
 `STATS_INTERVAL_SEC`, `STATS_INTERVAL_BATTERY_SEC`,
 `HEARTBEAT_INTERVAL_SEC`, `UPDATE_CHECK_ENABLED`,
 `UPDATE_CHECK_INTERVAL_HOURS`, `PONG_TIMEOUT_SEC`, `OHM_PORT`,
-`ADMIN_ALLOWED_COMMANDS`, `AGENT_SKIP_TLS_VERIFY`, `AGENT_DOCKER_ENABLED`,
-`AGENT_DOCKER_SOCKET`, and `LOG_FILE`.
+`ADMIN_ALLOWED_COMMANDS`, `AGENT_SKIP_TLS_VERIFY`, `AGENT_LOGIN_ENABLED`,
+`AGENT_LOGIN_PASSWORDLESS`, and `LOG_FILE`.
 
 The container entrypoint understands more names and renders them into the JSON
 before the agent starts; those are not read by the agent itself.

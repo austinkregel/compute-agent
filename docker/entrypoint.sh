@@ -72,6 +72,27 @@ to_int() {
   esac
 }
 
+# refuse_removed_env NAME... — stops the container when any named variable is
+# set (non-empty, as env_or reads it). These configured a feature the agent no
+# longer has; carrying on would let the operator believe it still applies.
+refuse_removed_env() {
+  local name why
+  for name in "$@"; do
+    [ -n "${!name:-}" ] || continue
+    case "$name" in
+      REQUIRE_COMMAND_TOKEN|COMMAND_TOKEN)
+        why="the agent has no command token, because every command from the server already carries a signature that the agent checks before running it." ;;
+      AGENT_DOCKER_ENABLED|AGENT_DOCKER_SOCKET)
+        why="the agent no longer manages Docker; containers are managed from a terminal session." ;;
+      BACKUP_SOURCE_ROOTS|BACKUP_DEST_ROOTS)
+        why="the agent no longer runs backups." ;;
+      *)
+        die "refuse_removed_env: no reason is recorded for $name" ;;
+    esac
+    die "$name was removed and no longer does anything: $why Unset $name."
+  done
+}
+
 # json_list_from_csv "a,b,c" — a JSON array; empty input yields [].
 json_list_from_csv() {
   if [ -z "${1:-}" ]; then
@@ -82,7 +103,7 @@ json_list_from_csv() {
 }
 
 # render_config — writes $CONFIG_PATH from the CFG_* variables set by a collector.
-# Written with mode 0600 first: it can hold a command token. The shared secret of agents from
+# Written with mode 0600 first. The shared secret of agents from
 # before docs/DEVICE-IDENTITY.md is never written; the agent takes AUTH_TOKEN from the environment.
 render_config() {
   local tmp="${CONFIG_PATH}.tmp"
@@ -105,13 +126,9 @@ render_config() {
       --argjson allowedCwds "$CFG_ALLOWED_CWDS" \
       --argjson adminMaxConcurrent "$CFG_ADMIN_MAX_CONCURRENT" \
       --argjson adminDefaultTimeoutSec "$CFG_ADMIN_DEFAULT_TIMEOUT" \
-      --argjson requireToken "$CFG_REQUIRE_TOKEN" \
-      --arg commandToken "$CFG_COMMAND_TOKEN" \
       --argjson enableAlerts "$CFG_ENABLE_ALERTS" \
       --argjson alertsScanIntervalSec "$CFG_ALERTS_SCAN_INTERVAL" \
       --argjson dirBrowseRoots "$CFG_DIRBROWSE_ROOTS" \
-      --argjson dockerEnabled "$CFG_DOCKER_ENABLED" \
-      --arg dockerSocket "$CFG_DOCKER_SOCKET" \
       --arg logFile "$CFG_LOG_FILE" \
       '{
         clientId: $clientId,
@@ -128,8 +145,6 @@ render_config() {
           allowedCwds: $allowedCwds,
           maxConcurrent: $adminMaxConcurrent,
           defaultTimeoutSec: $adminDefaultTimeoutSec,
-          requireToken: $requireToken,
-          commandToken: $commandToken,
           rateLimitMax: 0,
           rateLimitWindowSec: 0
         },
@@ -153,7 +168,6 @@ render_config() {
           lookbackHours: 24,
           categories: []
         },
-        docker: { enabled: $dockerEnabled, socketPath: $dockerSocket },
         variant: { desired: "headless" }
       }' > "$tmp"
   )
@@ -193,7 +207,6 @@ register() {
 collect_common_defaults() {
   CFG_UPDATE_CHECK="false"
   CFG_LOG_FILE="/data/agent.log"
-  CFG_DOCKER_SOCKET=""
 }
 
 collect_from_options() {
@@ -217,8 +230,6 @@ collect_from_options() {
   CFG_SHELL_IDLE_TIMEOUT=$(opt_or "shell_idle_timeout_sec" "60")
   CFG_ADMIN_MAX_CONCURRENT=$(opt_or "admin_max_concurrent" "1")
   CFG_ADMIN_DEFAULT_TIMEOUT=$(opt_or "admin_default_timeout_sec" "30")
-  CFG_REQUIRE_TOKEN=$(opt_or "require_command_token" "false")
-  CFG_COMMAND_TOKEN=$(opt_or "command_token" "")
   CFG_ENABLE_ALERTS=$(opt_or "enable_alerts" "true")
   CFG_ALERTS_SCAN_INTERVAL=$(opt_or "alerts_scan_interval_sec" "300")
   CFG_ALLOWED_COMMANDS=$(jq -c '.allowed_commands // []' "$OPTIONS_FILE")
@@ -226,8 +237,6 @@ collect_from_options() {
 
   # Supervisor-mapped volumes (see the add-on's config.yaml `map:` block).
   CFG_DIRBROWSE_ROOTS='["/homeassistant","/share","/ssl","/media","/data"]'
-  # No Docker socket is mapped into an add-on container.
-  CFG_DOCKER_ENABLED="false"
 }
 
 collect_from_env() {
@@ -254,15 +263,10 @@ collect_from_env() {
   CFG_SHELL_IDLE_TIMEOUT=$(to_int SHELL_IDLE_TIMEOUT_SEC "$(env_or SHELL_IDLE_TIMEOUT_SEC "60")")
   CFG_ADMIN_MAX_CONCURRENT=$(to_int ADMIN_MAX_CONCURRENT "$(env_or ADMIN_MAX_CONCURRENT "1")")
   CFG_ADMIN_DEFAULT_TIMEOUT=$(to_int ADMIN_DEFAULT_TIMEOUT_SEC "$(env_or ADMIN_DEFAULT_TIMEOUT_SEC "30")")
-  CFG_REQUIRE_TOKEN=$(to_bool REQUIRE_COMMAND_TOKEN "$(env_or REQUIRE_COMMAND_TOKEN "false")")
-  CFG_COMMAND_TOKEN=$(env_or COMMAND_TOKEN "")
   CFG_ENABLE_ALERTS=$(to_bool ENABLE_ALERTS "$(env_or ENABLE_ALERTS "true")")
   CFG_ALERTS_SCAN_INTERVAL=$(to_int ALERTS_SCAN_INTERVAL_SEC "$(env_or ALERTS_SCAN_INTERVAL_SEC "300")")
   CFG_ALLOWED_COMMANDS=$(json_list_from_csv "${ADMIN_ALLOWED_COMMANDS:-}")
   CFG_ALLOWED_CWDS=$(json_list_from_csv "${ADMIN_ALLOWED_CWDS:-}")
-
-  CFG_DOCKER_ENABLED=$(to_bool AGENT_DOCKER_ENABLED "$(env_or AGENT_DOCKER_ENABLED "true")")
-  CFG_DOCKER_SOCKET=$(env_or AGENT_DOCKER_SOCKET "")
 
   # Default file roots stay narrow: the agent's own /data volume, plus the host
   # filesystem only when the operator explicitly mounted it. Widen deliberately
@@ -287,6 +291,9 @@ case "${1:-}" in
     exec /usr/local/bin/compute-agent "$@" --config "$CONFIG_PATH"
     ;;
 esac
+
+refuse_removed_env REQUIRE_COMMAND_TOKEN COMMAND_TOKEN \
+  AGENT_DOCKER_ENABLED AGENT_DOCKER_SOCKET BACKUP_SOURCE_ROOTS BACKUP_DEST_ROOTS
 
 if [ -n "${AGENT_CONFIG_JSON:-}" ]; then
   log "writing config from AGENT_CONFIG_JSON -> $CONFIG_PATH"

@@ -9,8 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/austinkregel/compute-agent/pkg/config"
+	"github.com/austinkregel/compute-agent/pkg/admin"
 	"github.com/austinkregel/compute-agent/pkg/logging"
+	"github.com/austinkregel/compute-agent/pkg/testutil"
 	"github.com/austinkregel/compute-agent/pkg/transport"
 )
 
@@ -18,25 +19,18 @@ import (
 // Instead, we'll test the handlers with a real transport or skip integration tests
 
 func TestNew_ValidConfig(t *testing.T) {
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "test-token",
-		Transport: config.TransportConfig{
-			Path: "/socket.io",
-		},
-		Admin: config.AdminConfig{
-			EnableShell: true,
-			Allowed:     []string{"echo"},
-		},
-		Shell: config.ShellConfig{
-			Command: "/bin/bash",
-			Args:    []string{"-l"},
-		},
-	}
+	cfg := testutil.Config(t)
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://example.com"
+	cfg.AuthToken = "test-token"
+	cfg.Transport.Path = "/socket.io"
+	cfg.Admin.EnableShell = true
+	cfg.Admin.Allowed = []string{"echo"}
+	cfg.Shell.Command = "/bin/bash"
+	cfg.Shell.Args = []string{"-l"}
 	log, _ := logging.New(logging.Options{Level: "error"})
 
-	agent, err := New(cfg, log)
+	agent, err := New(cfg, "", log)
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
@@ -52,16 +46,16 @@ func TestNew_ValidConfig(t *testing.T) {
 }
 
 func TestHandleHello(t *testing.T) {
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "test-token",
-		Transport: config.TransportConfig{Path: "/socket.io"},
-		Admin:     config.AdminConfig{EnableShell: true},
-		Shell:     config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
-	}
+	cfg := testutil.Config(t)
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://example.com"
+	cfg.AuthToken = "test-token"
+	cfg.Transport.Path = "/socket.io"
+	cfg.Admin.EnableShell = true
+	cfg.Shell.Command = "/bin/bash"
+	cfg.Shell.Args = []string{"-l"}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent := mustNewAgent(t, cfg, log)
 
 	// Should not panic
 	agent.handleHello()
@@ -71,22 +65,19 @@ func TestHandleAdminRun(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell command test not portable to windows")
 	}
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "test-token",
-		Transport: config.TransportConfig{Path: "/socket.io"},
-		Admin: config.AdminConfig{
-			EnableShell: true,
-			Allowed:     []string{"echo"},
-		},
-		Shell: config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
-	}
+	cfg := testutil.Config(t)
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://example.com"
+	cfg.AuthToken = "test-token"
+	cfg.Transport.Path = "/socket.io"
+	cfg.Admin.EnableShell = true
+	cfg.Admin.Allowed = []string{"echo"}
+	cfg.Shell.Command = "/bin/bash"
+	cfg.Shell.Args = []string{"-l"}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent := mustNewAgent(t, cfg, log)
 
 	msg := transport.AdminCommand{
-		Token: "token-123",
 		Cmd: transport.CommandSpec{
 			Command:    "echo test",
 			TimeoutSec: 5,
@@ -97,78 +88,46 @@ func TestHandleAdminRun(t *testing.T) {
 	agent.handleAdminRun(msg)
 }
 
-func TestAdminRun_UnauthenticatedRequest_Blocked(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell command test not portable to windows")
+// admin_run once applied `echo <b64> | base64 -d | crontab -` by piping the
+// decoded text into `crontab -`. It must now be refused like any other shell
+// pipeline, even with every command in it allowlisted. Where /bin/sh exists, a
+// stand-in `crontab` first on PATH records whether it ran.
+func TestAdminRun_CrontabPipelineRefused(t *testing.T) {
+	bin := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "crontab-ran")
+	stub := "#!/bin/sh\n: > '" + marker + "'\n"
+	if err := os.WriteFile(filepath.Join(bin, "crontab"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	tmpdir := t.TempDir()
-	target := filepath.Join(tmpdir, "pwned")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "test-token",
-		Transport: config.TransportConfig{Path: "/socket.io"},
-		Admin: config.AdminConfig{
-			EnableShell:   false,
-			Allowed:       []string{"touch"},
-			MaxConcurrent: 1,
-			// New security settings (implemented in this hardening pass).
-			RequireToken: true,
-			CommandToken: "secret",
-		},
-		Shell: config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
-	}
+	cfg := testutil.Config(t)
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://example.com"
+	cfg.AuthToken = "test-token"
+	cfg.Transport.Path = "/socket.io"
+	cfg.Admin.Allowed = []string{"echo", "base64", "base64 -d", "crontab", "crontab -"}
+	cfg.Admin.MaxConcurrent = 1
+	cfg.Shell.Command = "/bin/bash"
+	cfg.Shell.Args = []string{"-l"}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent, err := New(cfg, "", log)
+	if err != nil {
+		t.Fatal(err)
+	}
 
+	pipeline := "echo KiAqICogKiAqIGlkCg== | base64 -d | crontab -"
 	agent.handleAdminRun(transport.AdminCommand{
-		Token: "invalid",
-		Cmd: transport.CommandSpec{
-			Command:    "touch " + target,
-			TimeoutSec: 5,
-		},
+		Cmd: transport.CommandSpec{Command: pipeline, TimeoutSec: 5},
 	})
-
-	if _, err := os.Stat(target); err == nil {
-		t.Fatalf("expected unauthenticated admin_run to be blocked (file created: %s)", target)
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("crontab ran: admin_run applied the pipeline")
 	}
-}
 
-func TestAdminRun_AuthenticatedRequest_Allows(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell command test not portable to windows")
-	}
-	tmpdir := t.TempDir()
-	target := filepath.Join(tmpdir, "ok")
-
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "test-token",
-		Transport: config.TransportConfig{Path: "/socket.io"},
-		Admin: config.AdminConfig{
-			EnableShell:   false,
-			Allowed:       []string{"touch"},
-			MaxConcurrent: 1,
-			RequireToken:  true,
-			CommandToken:  "secret",
-		},
-		Shell: config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
-	}
-	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
-
-	agent.handleAdminRun(transport.AdminCommand{
-		Token: "secret",
-		Cmd: transport.CommandSpec{
-			Command:    "touch " + target,
-			TimeoutSec: 5,
-		},
-	})
-
-	if _, err := os.Stat(target); err != nil {
-		t.Fatalf("expected authenticated admin_run to be allowed, stat error: %v", err)
+	// handleAdminRun only emits its result; the runner it uses shows the refusal.
+	res := agent.admin.RunCommand(context.Background(), admin.CommandRequest{Command: pipeline, Timeout: 5 * time.Second})
+	if res.Summary.Code != 126 || res.Error != "command contains forbidden characters" {
+		t.Errorf("want refusal (126, forbidden characters), got code=%d error=%q", res.Summary.Code, res.Error)
 	}
 }
 
@@ -179,19 +138,17 @@ func TestHandleShellStart(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell test not portable to windows")
 	}
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "test-token",
-		Transport: config.TransportConfig{Path: "/socket.io"},
-		Admin: config.AdminConfig{
-			EnableShell:   true,
-			MaxConcurrent: 1,
-		},
-		Shell: config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
-	}
+	cfg := testutil.Config(t)
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://example.com"
+	cfg.AuthToken = "test-token"
+	cfg.Transport.Path = "/socket.io"
+	cfg.Admin.EnableShell = true
+	cfg.Admin.MaxConcurrent = 1
+	cfg.Shell.Command = "/bin/bash"
+	cfg.Shell.Args = []string{"-l"}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent := mustNewAgent(t, cfg, log)
 
 	msg := transport.ShellStart{
 		Session: "session-1",
@@ -210,15 +167,17 @@ func TestHandleShellStart_NeverFallsBackFromLogin(t *testing.T) {
 		t.Skip("shell test not portable to windows")
 	}
 	ran := filepath.Join(t.TempDir(), "ran")
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "test-token",
-		Admin:     config.AdminConfig{EnableShell: true, MaxConcurrent: 1},
-		Shell:     config.ShellConfig{Command: "/bin/sh", Args: []string{"-c", "touch '" + ran + "'"}, Login: false},
-	}
+	cfg := testutil.Config(t)
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://example.com"
+	cfg.AuthToken = "test-token"
+	cfg.Admin.EnableShell = true
+	cfg.Admin.MaxConcurrent = 1
+	cfg.Shell.Command = "/bin/sh"
+	cfg.Shell.Args = []string{"-c", "touch '" + ran + "'"}
+	cfg.Shell.Login = false
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, err := New(cfg, log)
+	agent, err := New(cfg, "", log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,19 +202,17 @@ func TestHandleShellStart_NeverFallsBackFromLogin(t *testing.T) {
 }
 
 func TestHandleShellInput(t *testing.T) {
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "test-token",
-		Transport: config.TransportConfig{Path: "/socket.io"},
-		Admin: config.AdminConfig{
-			EnableShell:   true,
-			MaxConcurrent: 1,
-		},
-		Shell: config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
-	}
+	cfg := testutil.Config(t)
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://example.com"
+	cfg.AuthToken = "test-token"
+	cfg.Transport.Path = "/socket.io"
+	cfg.Admin.EnableShell = true
+	cfg.Admin.MaxConcurrent = 1
+	cfg.Shell.Command = "/bin/bash"
+	cfg.Shell.Args = []string{"-l"}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent := mustNewAgent(t, cfg, log)
 
 	msg := transport.ShellInput{
 		Session: "unknown-session",
@@ -267,19 +224,17 @@ func TestHandleShellInput(t *testing.T) {
 }
 
 func TestHandleShellResize(t *testing.T) {
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "test-token",
-		Transport: config.TransportConfig{Path: "/socket.io"},
-		Admin: config.AdminConfig{
-			EnableShell:   true,
-			MaxConcurrent: 1,
-		},
-		Shell: config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
-	}
+	cfg := testutil.Config(t)
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://example.com"
+	cfg.AuthToken = "test-token"
+	cfg.Transport.Path = "/socket.io"
+	cfg.Admin.EnableShell = true
+	cfg.Admin.MaxConcurrent = 1
+	cfg.Shell.Command = "/bin/bash"
+	cfg.Shell.Args = []string{"-l"}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent := mustNewAgent(t, cfg, log)
 
 	msg := transport.ShellResize{
 		Session: "unknown-session",
@@ -292,19 +247,17 @@ func TestHandleShellResize(t *testing.T) {
 }
 
 func TestHandleShellClose(t *testing.T) {
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "test-token",
-		Transport: config.TransportConfig{Path: "/socket.io"},
-		Admin: config.AdminConfig{
-			EnableShell:   true,
-			MaxConcurrent: 1,
-		},
-		Shell: config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
-	}
+	cfg := testutil.Config(t)
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://example.com"
+	cfg.AuthToken = "test-token"
+	cfg.Transport.Path = "/socket.io"
+	cfg.Admin.EnableShell = true
+	cfg.Admin.MaxConcurrent = 1
+	cfg.Shell.Command = "/bin/bash"
+	cfg.Shell.Args = []string{"-l"}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent := mustNewAgent(t, cfg, log)
 
 	msg := transport.ShellClose{
 		Session: "unknown-session",
@@ -318,16 +271,16 @@ func TestHandleSyncKeys_ValidUser(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping network test in short mode")
 	}
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "test-token",
-		Transport: config.TransportConfig{Path: "/socket.io"},
-		Admin:     config.AdminConfig{EnableShell: true},
-		Shell:     config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
-	}
+	cfg := testutil.Config(t)
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://example.com"
+	cfg.AuthToken = "test-token"
+	cfg.Transport.Path = "/socket.io"
+	cfg.Admin.EnableShell = true
+	cfg.Shell.Command = "/bin/bash"
+	cfg.Shell.Args = []string{"-l"}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent := mustNewAgent(t, cfg, log)
 
 	// We can't easily test the actual GitHub API call, but we can test the handler
 	msg := transport.SyncKeysRequest{
@@ -339,16 +292,16 @@ func TestHandleSyncKeys_ValidUser(t *testing.T) {
 }
 
 func TestSyncAuthorizedKeys_InvalidUser(t *testing.T) {
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "test-token",
-		Transport: config.TransportConfig{Path: "/socket.io"},
-		Admin:     config.AdminConfig{EnableShell: true},
-		Shell:     config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
-	}
+	cfg := testutil.Config(t)
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://example.com"
+	cfg.AuthToken = "test-token"
+	cfg.Transport.Path = "/socket.io"
+	cfg.Admin.EnableShell = true
+	cfg.Shell.Command = "/bin/bash"
+	cfg.Shell.Args = []string{"-l"}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent := mustNewAgent(t, cfg, log)
 
 	// Invalid username (contains invalid characters)
 	_, err := agent.syncAuthorizedKeys("invalid user!")
@@ -358,16 +311,16 @@ func TestSyncAuthorizedKeys_InvalidUser(t *testing.T) {
 }
 
 func TestSyncAuthorizedKeys_EmptyUser(t *testing.T) {
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "test-token",
-		Transport: config.TransportConfig{Path: "/socket.io"},
-		Admin:     config.AdminConfig{EnableShell: true},
-		Shell:     config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
-	}
+	cfg := testutil.Config(t)
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://example.com"
+	cfg.AuthToken = "test-token"
+	cfg.Transport.Path = "/socket.io"
+	cfg.Admin.EnableShell = true
+	cfg.Shell.Command = "/bin/bash"
+	cfg.Shell.Args = []string{"-l"}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent := mustNewAgent(t, cfg, log)
 
 	_, err := agent.syncAuthorizedKeys("")
 	if err == nil {
@@ -423,48 +376,48 @@ func TestSyncKeys_InvalidSSHKey_Blocked(t *testing.T) {
 }
 
 func TestEmitShellOutput(t *testing.T) {
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "test-token",
-		Transport: config.TransportConfig{Path: "/socket.io"},
-		Admin:     config.AdminConfig{EnableShell: true},
-		Shell:     config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
-	}
+	cfg := testutil.Config(t)
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://example.com"
+	cfg.AuthToken = "test-token"
+	cfg.Transport.Path = "/socket.io"
+	cfg.Admin.EnableShell = true
+	cfg.Shell.Command = "/bin/bash"
+	cfg.Shell.Args = []string{"-l"}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent := mustNewAgent(t, cfg, log)
 
 	// Should not panic even if transport is not connected
 	agent.emitShellOutput("session-1", []byte("test output"))
 }
 
 func TestEmitShellClosed(t *testing.T) {
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "test-token",
-		Transport: config.TransportConfig{Path: "/socket.io"},
-		Admin:     config.AdminConfig{EnableShell: true},
-		Shell:     config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
-	}
+	cfg := testutil.Config(t)
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://example.com"
+	cfg.AuthToken = "test-token"
+	cfg.Transport.Path = "/socket.io"
+	cfg.Admin.EnableShell = true
+	cfg.Shell.Command = "/bin/bash"
+	cfg.Shell.Args = []string{"-l"}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent := mustNewAgent(t, cfg, log)
 
 	// Should not panic even if transport is not connected
 	agent.emitShellClosed("session-1", 0, "exit")
 }
 
 func TestCtxOrBackground(t *testing.T) {
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "test-token",
-		Transport: config.TransportConfig{Path: "/socket.io"},
-		Admin:     config.AdminConfig{EnableShell: true},
-		Shell:     config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
-	}
+	cfg := testutil.Config(t)
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://example.com"
+	cfg.AuthToken = "test-token"
+	cfg.Transport.Path = "/socket.io"
+	cfg.Admin.EnableShell = true
+	cfg.Shell.Command = "/bin/bash"
+	cfg.Shell.Args = []string{"-l"}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent := mustNewAgent(t, cfg, log)
 
 	// Before Run(), ctx should be nil, so should return background
 	ctx := agent.ctxOrBackground()
@@ -487,16 +440,16 @@ func TestRun_ContextCancellation(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
 	}
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "test-token",
-		Transport: config.TransportConfig{Path: "/socket.io"},
-		Admin:     config.AdminConfig{EnableShell: true},
-		Shell:     config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
-	}
+	cfg := testutil.Config(t)
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://example.com"
+	cfg.AuthToken = "test-token"
+	cfg.Transport.Path = "/socket.io"
+	cfg.Admin.EnableShell = true
+	cfg.Shell.Command = "/bin/bash"
+	cfg.Shell.Args = []string{"-l"}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent := mustNewAgent(t, cfg, log)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // Cancel immediately
@@ -505,30 +458,6 @@ func TestRun_ContextCancellation(t *testing.T) {
 	err := agent.Run(ctx)
 	if err == nil {
 		t.Error("expected error from cancelled context")
-	}
-}
-
-func TestSummarizeTokenForLog(t *testing.T) {
-	tests := []struct {
-		name  string
-		token string
-		want  string
-	}{
-		{"empty", "", ""},
-		{"whitespace only", "   ", ""},
-		{"short token", "abc", "abc"},
-		{"exactly 10 chars", "1234567890", "1234567890"},
-		{"long token", "abcdefghijklmnop", "abcd…mnop"},
-		{"very long token", "this-is-a-very-long-token-for-testing", "this…ting"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := summarizeTokenForLog(tt.token)
-			if got != tt.want {
-				t.Errorf("summarizeTokenForLog(%q) = %q, want %q", tt.token, got, tt.want)
-			}
-		})
 	}
 }
 
@@ -555,11 +484,13 @@ func TestSummarizeCommandForLog(t *testing.T) {
 			wantTruncated: false,
 		},
 		{
-			name:          "cron update pipeline",
+			// No longer special-cased: the runner refuses this pipeline, and
+			// it is summarized like any other command.
+			name:          "crontab pipeline",
 			cmd:           "echo 'abc' | base64 -d | crontab -",
 			wantBase:      "echo",
-			wantPreview:   "cron update pipeline (redacted)",
-			wantTruncated: true,
+			wantPreview:   "echo 'abc' | base64 -d | crontab -",
+			wantTruncated: false,
 		},
 		{
 			name:          "long command truncated",
@@ -672,16 +603,16 @@ func TestIsValidAuthorizedKeyLine_EdgeCases(t *testing.T) {
 }
 
 func TestHandleCheckUpdates(t *testing.T) {
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "test-token",
-		Transport: config.TransportConfig{Path: "/socket.io"},
-		Admin:     config.AdminConfig{EnableShell: true},
-		Shell:     config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
-	}
+	cfg := testutil.Config(t)
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://example.com"
+	cfg.AuthToken = "test-token"
+	cfg.Transport.Path = "/socket.io"
+	cfg.Admin.EnableShell = true
+	cfg.Shell.Command = "/bin/bash"
+	cfg.Shell.Args = []string{"-l"}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent := mustNewAgent(t, cfg, log)
 
 	// Should not panic even with nil telemetry
 	agent.telemetry = nil
@@ -695,17 +626,17 @@ func TestHandleDirListRequest(t *testing.T) {
 	tmpDir := t.TempDir()
 	os.WriteFile(filepath.Join(tmpDir, "test.txt"), []byte("test"), 0o644)
 
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "test-token",
-		Transport: config.TransportConfig{Path: "/socket.io"},
-		Admin:     config.AdminConfig{EnableShell: true},
-		Shell:     config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
-		DirBrowse: config.DirBrowseConfig{AllowedRoots: []string{tmpDir}},
-	}
+	cfg := testutil.Config(t)
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://example.com"
+	cfg.AuthToken = "test-token"
+	cfg.Transport.Path = "/socket.io"
+	cfg.Admin.EnableShell = true
+	cfg.Shell.Command = "/bin/bash"
+	cfg.Shell.Args = []string{"-l"}
+	cfg.DirBrowse.AllowedRoots = []string{tmpDir}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent := mustNewAgent(t, cfg, log)
 
 	// Should not panic
 	agent.handleDirListRequest(transport.DirListRequest{
@@ -733,14 +664,13 @@ func TestToTransportDirEntries(t *testing.T) {
 	}
 
 	// Build dirbrowse entries manually for testing
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "test-token",
-		Transport: config.TransportConfig{Path: "/socket.io"},
-	}
+	cfg := testutil.Config(t)
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://example.com"
+	cfg.AuthToken = "test-token"
+	cfg.Transport.Path = "/socket.io"
 	log, _ := logging.New(logging.Options{Level: "error"})
-	_, _ = New(cfg, log)
+	mustNewAgent(t, cfg, log)
 
 	// Just verify the function exists and doesn't panic
 	// (the actual conversion is straightforward)
@@ -752,16 +682,16 @@ func TestToTransportDirEntries(t *testing.T) {
 func TestHandleFileOperations(t *testing.T) {
 	tmpDir := t.TempDir()
 
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "test-token",
-		Transport: config.TransportConfig{Path: "/socket.io"},
-		Admin:     config.AdminConfig{EnableShell: true},
-		Shell:     config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
-	}
+	cfg := testutil.Config(t)
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://example.com"
+	cfg.AuthToken = "test-token"
+	cfg.Transport.Path = "/socket.io"
+	cfg.Admin.EnableShell = true
+	cfg.Shell.Command = "/bin/bash"
+	cfg.Shell.Args = []string{"-l"}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent := mustNewAgent(t, cfg, log)
 
 	// Test file put start
 	agent.handleFilePutStart(transport.FilePutStartRequest{
@@ -805,16 +735,16 @@ func TestHandleFileDelete(t *testing.T) {
 	testFile := filepath.Join(tmpDir, "deleteme.txt")
 	os.WriteFile(testFile, []byte("delete me"), 0o644)
 
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "test-token",
-		Transport: config.TransportConfig{Path: "/socket.io"},
-		Admin:     config.AdminConfig{EnableShell: true},
-		Shell:     config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
-	}
+	cfg := testutil.Config(t)
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://example.com"
+	cfg.AuthToken = "test-token"
+	cfg.Transport.Path = "/socket.io"
+	cfg.Admin.EnableShell = true
+	cfg.Shell.Command = "/bin/bash"
+	cfg.Shell.Args = []string{"-l"}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent := mustNewAgent(t, cfg, log)
 
 	// Delete the file
 	agent.handleFileDelete(transport.FileDeleteRequest{
@@ -847,16 +777,16 @@ func TestHandleFileChmod(t *testing.T) {
 	testFile := filepath.Join(tmpDir, "chmodme.txt")
 	os.WriteFile(testFile, []byte("chmod me"), 0o644)
 
-	cfg := &config.Config{
-		ClientID:  "test-client",
-		ServerURL: "https://example.com",
-		AuthToken: "test-token",
-		Transport: config.TransportConfig{Path: "/socket.io"},
-		Admin:     config.AdminConfig{EnableShell: true},
-		Shell:     config.ShellConfig{Command: "/bin/bash", Args: []string{"-l"}},
-	}
+	cfg := testutil.Config(t)
+	cfg.ClientID = "test-client"
+	cfg.ServerURL = "https://example.com"
+	cfg.AuthToken = "test-token"
+	cfg.Transport.Path = "/socket.io"
+	cfg.Admin.EnableShell = true
+	cfg.Shell.Command = "/bin/bash"
+	cfg.Shell.Args = []string{"-l"}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	agent, _ := New(cfg, log)
+	agent := mustNewAgent(t, cfg, log)
 
 	// Chmod the file
 	agent.handleFileChmod(transport.FileChmodRequest{

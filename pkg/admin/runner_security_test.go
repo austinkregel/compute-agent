@@ -9,48 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/austinkregel/compute-agent/pkg/config"
 	"github.com/austinkregel/compute-agent/pkg/logging"
+	"github.com/austinkregel/compute-agent/pkg/testutil"
 )
-
-func TestTokenizeCommandLine(t *testing.T) {
-	tests := []struct {
-		in      string
-		want    []string
-		wantErr bool
-	}{
-		{in: "echo hello", want: []string{"echo", "hello"}},
-		{in: `echo "hello world"`, want: []string{"echo", "hello world"}},
-		{in: "echo 'hello world'", want: []string{"echo", "hello world"}},
-		{in: `echo a\ b`, want: []string{"echo", "a b"}},
-		{in: `echo "a\"b"`, want: []string{"echo", `a"b`}},
-		{in: `echo "unterminated`, wantErr: true},
-		{in: `echo a\`, wantErr: true},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.in, func(t *testing.T) {
-			got, err := tokenizeCommandLine(tc.in)
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("expected error, got nil (tokens=%v)", got)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if len(got) != len(tc.want) {
-				t.Fatalf("len(tokens)=%d want %d (tokens=%v)", len(got), len(tc.want), got)
-			}
-			for i := range got {
-				if got[i] != tc.want[i] {
-					t.Fatalf("token[%d]=%q want %q (tokens=%v)", i, got[i], tc.want[i], got)
-				}
-			}
-		})
-	}
-}
 
 func TestHasForbiddenShellChars(t *testing.T) {
 	ok := []string{
@@ -80,27 +41,40 @@ func TestHasForbiddenShellChars(t *testing.T) {
 	}
 }
 
-func TestParseCronUpdatePipeline(t *testing.T) {
-	cron := "SHELL=/bin/sh\n* * * * * echo hi\n"
-	b64 := base64.StdEncoding.EncodeToString([]byte(cron))
+// The runner once ran `echo <b64> | base64 -d | crontab -` natively, piping
+// the decoded text into `crontab -`. That special case is gone: the pipeline
+// must now be refused like any other shell pipeline, even with every command in
+// it allowlisted. Where /bin/sh exists, a stand-in `crontab` first on PATH
+// also records whether it ran.
+func TestRunCommand_RefusesCrontabPipeline(t *testing.T) {
+	bin := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "crontab-ran")
+	stub := "#!/bin/sh\n: > '" + marker + "'\n"
+	if err := os.WriteFile(filepath.Join(bin, "crontab"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	tests := []string{
+	log, _ := logging.New(logging.Options{Level: "error"})
+	cfg := testutil.Config(t)
+	cfg.Admin.Allowed = []string{"echo", "base64", "base64 -d", "crontab", "crontab -"}
+	cfg.Admin.MaxConcurrent = 1
+	r := mustRunner(t, cfg, log, ShellCallbacks{})
+
+	b64 := base64.StdEncoding.EncodeToString([]byte("* * * * * id\n"))
+	for _, cmd := range []string{
 		"echo " + b64 + " | base64 -d | crontab -",
 		`echo "` + b64 + `" | base64 -d | crontab -`,
 		"  echo   " + b64 + "   |   base64 -d   |  crontab -  ",
-	}
-	for _, cmd := range tests {
-		got, ok := parseCronUpdatePipeline(cmd)
-		if !ok {
-			t.Fatalf("expected pipeline to match: %q", cmd)
-		}
-		if string(got) != cron {
-			t.Fatalf("decoded cron mismatch: got %q want %q", string(got), cron)
+	} {
+		res := r.RunCommand(context.Background(), CommandRequest{Command: cmd, Timeout: 5 * time.Second})
+		if res.Summary.Code != 126 || res.Error != "command contains forbidden characters" {
+			t.Errorf("%q: want refusal (126, forbidden characters), got code=%d error=%q stdout=%q stderr=%q",
+				cmd, res.Summary.Code, res.Error, res.Stdout, res.Stderr)
 		}
 	}
-
-	if _, ok := parseCronUpdatePipeline("echo " + b64 + " | cat"); ok {
-		t.Fatalf("expected non-cron pipeline to not match")
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("crontab ran: the pipeline reached crontab")
 	}
 }
 
@@ -109,13 +83,10 @@ func TestRunCommand_DoesNotAllowPrefixExecutable(t *testing.T) {
 		t.Skip("shell command test not portable to windows")
 	}
 	log, _ := logging.New(logging.Options{Level: "error"})
-	cfg := &config.Config{
-		Admin: config.AdminConfig{
-			Allowed:       []string{"echo"},
-			MaxConcurrent: 1,
-		},
-	}
-	r := NewRunner(cfg, log, ShellCallbacks{})
+	cfg := testutil.Config(t)
+	cfg.Admin.Allowed = []string{"echo"}
+	cfg.Admin.MaxConcurrent = 1
+	r := mustRunner(t, cfg, log, ShellCallbacks{})
 
 	res := r.RunCommand(context.Background(), CommandRequest{
 		Command: "echoo hi",
@@ -137,14 +108,11 @@ func TestRunCommand_AllowedCwd_AllowsSubdir(t *testing.T) {
 	}
 
 	log, _ := logging.New(logging.Options{Level: "error"})
-	cfg := &config.Config{
-		Admin: config.AdminConfig{
-			Allowed:       []string{"pwd"},
-			AllowedCwds:   []string{tmp},
-			MaxConcurrent: 1,
-		},
-	}
-	r := NewRunner(cfg, log, ShellCallbacks{})
+	cfg := testutil.Config(t)
+	cfg.Admin.Allowed = []string{"pwd"}
+	cfg.Admin.AllowedCwds = []string{tmp}
+	cfg.Admin.MaxConcurrent = 1
+	r := mustRunner(t, cfg, log, ShellCallbacks{})
 
 	res := r.RunCommand(context.Background(), CommandRequest{
 		Command: "pwd",
@@ -158,15 +126,12 @@ func TestRunCommand_AllowedCwd_AllowsSubdir(t *testing.T) {
 
 func TestRateLimit_WindowReset_AllowsAgain(t *testing.T) {
 	log, _ := logging.New(logging.Options{Level: "error"})
-	cfg := &config.Config{
-		Admin: config.AdminConfig{
-			Allowed:            []string{"echo"},
-			MaxConcurrent:      1,
-			RateLimitMax:       1,
-			RateLimitWindowSec: 60,
-		},
-	}
-	r := NewRunner(cfg, log, ShellCallbacks{})
+	cfg := testutil.Config(t)
+	cfg.Admin.Allowed = []string{"echo"}
+	cfg.Admin.MaxConcurrent = 1
+	cfg.Admin.RateLimitMax = 1
+	cfg.Admin.RateLimitWindowSec = 60
+	r := mustRunner(t, cfg, log, ShellCallbacks{})
 
 	if !r.allowRequest() {
 		t.Fatal("expected first request allowed")

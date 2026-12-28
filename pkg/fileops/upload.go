@@ -24,8 +24,10 @@ type upload struct {
 	written   int64
 	mode      *os.FileMode
 	overwrite bool
-	file      *os.File
-	idle      *time.Timer
+	// mounted: path is a mount point, so the upload is copied into it (see stagingDir).
+	mounted bool
+	file    *os.File
+	idle    *time.Timer
 }
 
 // UploadManager takes in whole files. A file is put in its place in one go once all of it has
@@ -65,12 +67,16 @@ func (m *UploadManager) StartUpload(requestID, path string, size int64, modeStr 
 		mode = &parsed
 	}
 
+	dir, mounted := filepath.Dir(target), false
 	switch _, err := os.Lstat(target); {
 	case err == nil:
 		if !overwrite {
 			return "", fmt.Errorf("%w: %s", ErrFileExists, target)
 		}
 		if target, err = replaceable(target, allowed); err != nil {
+			return "", err
+		}
+		if dir, mounted, err = stagingDir(target); err != nil {
 			return "", err
 		}
 	case !errors.Is(err, os.ErrNotExist):
@@ -82,16 +88,16 @@ func (m *UploadManager) StartUpload(requestID, path string, size int64, modeStr 
 	if _, exists := m.uploads[requestID]; exists {
 		return "", ErrUploadInProgress
 	}
-	dir := filepath.Dir(target)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return "", fmt.Errorf("create parent directory: %w", err)
 	}
-	// In the same directory, so that it can be renamed.
+	// Where stagingDir says: in the same directory, so that it can be renamed, unless the file is
+	// a mount point.
 	file, err := os.CreateTemp(dir, ".upload-*")
 	if err != nil {
 		return "", fmt.Errorf("create temp file: %w", err)
 	}
-	u := &upload{path: target, size: size, mode: mode, overwrite: overwrite, file: file}
+	u := &upload{path: target, size: size, mode: mode, overwrite: overwrite, mounted: mounted, file: file}
 	// Without this, an upload whose sender went away would leave its file behind.
 	u.idle = time.AfterFunc(m.idleTimeout, func() {
 		if m.take(requestID, u) {
@@ -202,6 +208,19 @@ func (u *upload) place(checksum string) (saved Saved, placed bool, err error) {
 	if err := u.file.Sync(); err != nil {
 		return Saved{}, false, fmt.Errorf("sync: %w", err)
 	}
+	if u.mounted {
+		if err := overwrite(u.path, u.file); err != nil {
+			return Saved{}, false, err
+		}
+		if u.mode != nil {
+			if err := os.Chmod(u.path, *u.mode); err != nil {
+				return Saved{}, false, fmt.Errorf("chmod: %w", err)
+			}
+		}
+		// The copy that was collected is not needed any more; discard removes it.
+		saved, err = describe(u.path)
+		return saved, false, err
+	}
 	if err := u.file.Close(); err != nil {
 		return Saved{}, false, fmt.Errorf("close: %w", err)
 	}
@@ -237,6 +256,11 @@ func (u *upload) setAttributes() error {
 		}
 		if err := checkReplaceable(info); err != nil {
 			return err
+		}
+		// Written in place, a mount point keeps its own; a mode the upload names is set on it
+		// once it is written.
+		if u.mounted {
+			return nil
 		}
 		old, err := os.Open(u.path)
 		if err != nil {

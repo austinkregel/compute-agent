@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/austinkregel/compute-agent/pkg/config"
 	"github.com/austinkregel/compute-agent/pkg/logging"
 	"github.com/shirou/gopsutil/v3/disk"
 	"github.com/shirou/gopsutil/v3/host"
@@ -15,7 +14,7 @@ import (
 func TestEmitSample_FiltersSnapMountsOnLinux(t *testing.T) {
 	log, _ := logging.New(logging.Options{Level: "error"})
 	emitter := &mockEmitter{}
-	pub := NewPublisher(&config.Config{StatsIntervalSec: 60}, log, emitter)
+	pub := mustPublisher(t, testConfig(t, 60), log, emitter)
 
 	origBattery := getBatteryInfo
 	origTemps := hostSensorsTemperatures

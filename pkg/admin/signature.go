@@ -1,12 +1,13 @@
 package admin
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"aead.dev/minisign"
 
+	"github.com/austinkregel/compute-agent/pkg/config"
 	"github.com/austinkregel/compute-agent/pkg/logging"
 )
 
@@ -28,23 +29,35 @@ type sigCacheEntry struct {
 	ok    bool
 }
 
-// parseTrustedSigners decodes config public-key strings (base64, with an optional
-// "minisign:" prefix) into keys, skipping — and logging — malformed entries.
-func parseTrustedSigners(entries []string, log *logging.Logger) []minisign.PublicKey {
+// parseTrustedSigners decodes admin.trustedSigners (base64 minisign public
+// keys, with an optional "minisign:" prefix). An entry that is blank or not a
+// public key is refused, naming its index: dropping it would leave the host
+// trusting fewer keys than its config lists. A revoked release key
+// (config.RevokedReleaseKeys) is never trusted, whatever the config lists: it
+// is left out, with a warning naming its key ID when log is not nil.
+func parseTrustedSigners(entries []string, log *logging.Logger) ([]minisign.PublicKey, error) {
 	var keys []minisign.PublicKey
-	for _, entry := range entries {
-		s := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(entry), "minisign:"))
-		if s == "" {
-			continue
+	for i, entry := range entries {
+		pk, ok, err := config.ParseSigner(entry)
+		if err != nil {
+			return nil, fmt.Errorf("admin.trustedSigners[%d] is not a minisign public key: %v", i, err)
 		}
-		var pk minisign.PublicKey
-		if err := pk.UnmarshalText([]byte(s)); err != nil {
-			log.Debug("invalid trusted signer public key; ignoring", "error", err)
+		if !ok {
+			return nil, fmt.Errorf("admin.trustedSigners[%d] is not a minisign public key: it is empty", i)
+		}
+		_, revoked, err := config.RevokedSigner(pk)
+		if err != nil {
+			return nil, fmt.Errorf("admin.trustedSigners[%d]: cannot tell whether key %s was revoked: %w", i, config.SignerKeyID(pk), err)
+		}
+		if revoked {
+			if log != nil {
+				log.Warn("trusted signer is a revoked release key; not trusting it", "keyId", config.SignerKeyID(pk))
+			}
 			continue
 		}
 		keys = append(keys, pk)
 	}
-	return keys
+	return keys, nil
 }
 
 // permitted reports whether a command may run: either the operator allowlist

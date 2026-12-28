@@ -10,7 +10,6 @@ The Go agent that runs on managed machines. It keeps an outbound WebSocket conne
 - Remote shell (PTY on Unix, pipes on Windows) and allow-listed command execution.
 - Login terminals on Linux and macOS that keep running when the agent, its supervisor, Docker or the control plane restarts (see [Login terminals](#login-terminals)).
 - Directory browsing (local, SSH, SMB), file transfer and management, and log tailing.
-- Docker and Swarm inventory, container logs, compose scanning, and Swarm init/join/leave.
 - GitHub SSH key sync into `authorized_keys`.
 - Optional kiosk display, direct mode (an inbound listener for a trusted IDE client), and SMS bridging on Android.
 - Self-update from GitHub releases.
@@ -70,7 +69,7 @@ Battery and thermal telemetry come from the companion app rather than sysfs.
 This is not a fallback: an app-uid process cannot open `/sys/class/power_supply`
 or `/sys/class/thermal` on a stock device at all, so the companion is the only
 path to that data — and it yields more than sysfs would, including charge
-cycle count. The Docker probe still finds no daemon and degrades gracefully.
+cycle count.
 
 ## Release Artifacts
 
@@ -133,7 +132,7 @@ The agent reads a JSON config file: `./agent-config.json` by default, or the pat
   "statsIntervalSec": 60,
   "admin": {
     "enableShell": true,
-    "allowedCommands": ["uptime", "echo", "crontab -l"],
+    "allowedCommands": ["uptime", "echo", "df -h"],
     "maxConcurrent": 2,
     "defaultTimeoutSec": 30
   },
@@ -166,8 +165,7 @@ The agent always connects to `transport.path` (default `/ws/agent`), replacing a
 | `logging` | `file`, `level` (`./agent.log`, `info`) |
 | `shell` | `command`, `args`, `idleTimeoutSec` (`/bin/bash -l`, or `cmd.exe /Q` on Windows; `60`), and `login`, `passwordless` for [login terminals](#login-terminals) (`true`, none) |
 | `dirBrowse` | Browse roots and SSH/SMB settings. Empty `allowedRoots` leaves listing unrestricted |
-| `docker` | `enabled`, `socketPath` (`true`) |
-| `alerts` | Kernel log alerts (enabled on Linux only) |
+| `alerts` | Machine alerts: kernel log events (scanned on Linux only) and the agent's own `config` alerts. `enabled` (Linux only by default) and `categories` (empty means all) govern both. A category is one of `kernel_panic`, `oom`, `memory`, `hardware`, `segfault`, `disk_io`, `driver`, `thermal`, `watchdog`, `network`, `config` (`AllCategories` in `pkg/sysalerts/patterns.go`), in any case |
 | `connectivity` | DNS and TCP liveness probes |
 | `openHardwareMonitorPort` | Windows thermal source (`8085`) |
 | `kiosk` | See [Kiosk Mode](#kiosk-mode) |
@@ -175,6 +173,26 @@ The agent always connects to `transport.path` (default `/ws/agent`), replacing a
 | `telephony` | Android companion bridge: `enabled`, `companionAddr`, `companionToken` |
 
 The full set of fields is in [`pkg/config/config.go`](pkg/config/config.go).
+
+Only a key missing from the file takes its default. A value the file sets,
+including `[]`, `""`, `0` and `false`, is used as written. A value the agent
+cannot run on is refused at start, naming the key, rather than replaced: for
+example `0` for an interval, a count or a timeout (`statsIntervalSec`,
+`admin.maxConcurrent`, `admin.defaultTimeoutSec`, `alerts.maxAlerts`, …),
+`0` for `admin.rateLimitWindowSec` while `admin.rateLimitMax` is set, an unknown
+`logging.level`, `admin.allowlistMode`, `dirBrowse.sshHostKeyPolicy` or
+`kiosk.defaultKind`, an `admin.allowedCommands` entry that cannot be read as a
+command (an unclosed quote, a trailing backslash, or nothing but quotes) or an
+`admin.trustedSigners` entry that is not a public key, each named by its index,
+an `alerts.categories` entry that is not a category the agent knows (named by
+its index, with the list of names; case does not matter, but surrounding space
+does, as when the list is matched against alerts),
+or `null` for anything but a list or a map (a `null` list
+or map reads as empty). The same applies to the environment overrides below.
+A blank `admin.allowedCommands` entry names no command and is passed over.
+Where `0` has a meaning it is accepted: `admin.rateLimitMax` `0` turns rate
+limiting off and `shell.idleTimeoutSec` `0` keeps idle shells open. The checks
+are in `Validate` in `pkg/config/config.go`.
 
 Environment overrides:
 
@@ -189,10 +207,123 @@ Environment overrides:
 | `AGENT_SKIP_TLS_VERIFY` | `true/false` to bypass TLS verification (dev only) |
 | `AGENT_LOGIN_ENABLED` | `true/false`, whether login terminals are offered (the container image sets `false`) |
 | `AGENT_LOGIN_PASSWORDLESS` | comma-separated accounts whose login terminals open without a password |
-| `AGENT_DOCKER_ENABLED`, `AGENT_DOCKER_SOCKET` | Docker integration |
 | `OHM_PORT` | override OpenHardwareMonitor HTTP port (Windows thermal) |
 | `LOG_FILE` | log file path; takes precedence over `logging.file` |
 | `CLIENT_CONFIG_PATH` | alternate config path (also `--config`) |
+
+A variable that is set but empty counts as unset. A whole-number variable must
+be a whole number, and a true/false one must read `true`/`false`, `1`/`0`,
+`yes`/`no` or `on`/`off` in any case (the spellings `docker/entrypoint.sh`
+accepts). Any other value stops the agent at start with an error naming the
+variable and its value, rather than leaving the file's value in force. A value
+that parses but can't be used, such as `STATS_INTERVAL_SEC=0`, fails
+validation like the same value in the file.
+
+### Config migration
+
+On every start the agent compares its config file with the file's values merged
+over the defaults, both read as JSON. When they differ in meaning (keys it no
+longer reads, such as the old `docker` section or `admin.requireToken` and
+`admin.commandToken`, or keys the file lacks), it
+replaces the file with that merge: two-space indented, written to a temporary
+file in the same directory, synced and renamed over the original, keeping its
+owner, permissions and extended attributes (on Windows its access control list;
+the owner becomes the agent's account). A symbolic link is followed to the file
+it points to. Formatting or key order alone never causes a rewrite.
+
+A config file that is itself a mount point, such as one bind-mounted into a
+container as a single file (`-v ./agent-config.json:/data/agent-config.json`),
+cannot be renamed over: the kernel refuses with `EBUSY`. On Linux and Android
+the agent reads `/proc/self/mountinfo` first, and when the file is listed there
+as a mount point it writes it in place instead: it opens the existing file,
+writes the new content from the start, cuts it to the new length and syncs it.
+The file keeps its inode, owner and mode. This write is **not atomic**: a crash
+or power cut part way through can leave the file cut short or mixed, and the
+next start then refuses to load it, naming the parse error, until it is
+restored. If the mount table cannot be read or parsed, the file is not written
+at all and the migration fails with that reason. Other systems always use the
+rename.
+
+The same rule covers every file the dashboard changes through the agent: an
+edit (a patch) or an upload that overwrites a file. The new content is built
+first, then renamed over the file, or, when the file is a mount point, copied
+into it in place. For a mount point the new content is built in the temporary
+directory (`$TMPDIR`) rather than beside the file, so a writable file
+bind-mounted into a read-only directory can still be changed.
+
+What gets written is the file over the defaults only, taken before environment
+overrides and the values the agent derives from them (such as `LOG_FILE`). A
+token supplied through `AUTH_TOKEN` is never written. A value the file sets is
+never replaced by a default; only a missing key takes one.
+The file is rewritten only once the config has loaded and validated. Defaults
+written this way stay in the file: a later release that changes a default does
+not change it for this machine.
+
+The keys removed and added are logged by name at info level; values are never
+logged. If the file cannot be replaced (it has no write permission, the agent
+cannot write to its directory or the mount is read-only, it has other hard
+links and is not a mount point, or the mount table cannot be read), the agent keeps
+running on the migrated config in memory, logs the failure at error level, and
+raises a machine alert shown on the dashboard's Overview: severity `error`,
+category `config`, source `agent`, with a message such as `Config at
+/data/agent-config.json could not be migrated: the file is read-only. Removed:
+docker, docker.enabled. Missing: kiosk.listenAddr, 12 more.` It names keys only
+and stays within 500 bytes. It follows the alert settings like any other
+alert: it is reported only while `alerts.enabled` is on (the default on Linux
+only) and `alerts.categories` is empty or lists `config`. Then it is in every
+stats sample until the agent restarts, and the next start checks the file
+again. With alerts off, the error log line is the only report.
+
+### Allowlist pushed by the control plane
+
+The control plane pushes its command allowlist to the agent on connect and on
+every change; `admin.allowlistMode` decides how it combines with
+`admin.allowedCommands`. Its entries are read as the file's are: a blank entry
+is passed over, and any other entry that cannot be read as a command (an
+unclosed quote, a trailing backslash, or nothing but quotes) rejects the whole
+push. So does an `admin.allowlistMode` the agent does not know. A rejected push
+changes nothing: the allowlist in force stays as it was. The agent logs the
+reason at error level and raises a machine alert, severity `error`, category
+`config`, source `agent`, such as `The command allowlist the control plane
+pushed was not applied: its entry 3 "git \"log" cannot be read as a command:
+unclosed quote. The allowlist in force is unchanged.` Entries are counted from
+0 in the pushed list. The alert follows `alerts.enabled` and
+`alerts.categories` like any other, replaces the one for any earlier rejected
+push, and is withdrawn when a push is applied.
+
+### Release signing key
+
+A command whose first word is the absolute path of a binary carrying a valid
+detached `<path>.minisig` from a key in `admin.trustedSigners` runs regardless
+of the command allow list (see [`ADMIN_REQUIREMENTS.md`](ADMIN_REQUIREMENTS.md)). Every
+entry must be a minisign public key (base64, optionally prefixed `minisign:`); an
+entry that isn't one stops the agent at start, naming its position. The
+list defaults to one key, the Crucible release key (`ReleaseKey` in
+[`pkg/config/release_keys.go`](pkg/config/release_keys.go)). Setting the list in
+the config file replaces the default: any keys of your own, or `[]` to trust no
+signature at all. `admin.signatureTrustStrict` turns the mechanism off whatever
+the list holds.
+
+`RevokedReleaseKeys` in the same file maps release keys that must no longer be
+trusted to the key that replaced them, or to `""` for none. It ships empty. A
+key in that table is never trusted, even where a config file lists it: the
+agent drops it at start with a warning naming its minisign key ID. Migrating
+the config file also swaps it for its successor (or drops it where there is
+none), reported as a changed `admin.trustedSigners`; a successor already in the
+list is not added twice, and a list holding no revoked key is left exactly as
+written. A successor that was itself revoked later is followed to the newest
+key. An entry in the table that is not a public key, or a loop, stops the
+agent from loading its config.
+
+To rotate the release key:
+
+1. Make the new public key `ReleaseKey`, so agents whose file does not set
+   `admin.trustedSigners` trust it.
+2. Add `"<old key>": "<new key>"` to `RevokedReleaseKeys`, so agents whose file
+   lists the old key stop trusting it and have their file updated. To revoke a
+   key without a replacement, map it to `""`.
+3. Sign releases with the new key only. An agent trusts the new key once it
+   runs a build containing both changes.
 
 ## Registering a machine
 
@@ -262,7 +393,7 @@ reporting mode refuses the server's offer as it does other commands, so run `com
 
 With `"mode": "reporting"` the agent sends its stats and nothing else, whatever the server says. It
 refuses every command but `device_state` and `agent_update`, and doesn't start direct mode, kiosk,
-telephony, login terminals or the watching of containers. The capabilities say so. The server can
+telephony or login terminals. The capabilities say so. The server can
 only say when to look for an update, not which one: the agent takes the newest release of this
 repository, if it is newer. It also looks by itself, every `updateCheckIntervalHours`.
 
@@ -484,8 +615,12 @@ A ready-made compose file lives at [`docker/compose.yaml`](docker/compose.yaml).
 | Environment variables | Otherwise |
 
 A config the entrypoint generated is marked with a sibling `.generated` file, so
-changing an environment variable and restarting re-renders it, while a config
-you mounted yourself is never overwritten. Whichever source wins, the agent's
+changing an environment variable and restarting re-renders it, while the
+entrypoint never overwrites a config you mounted yourself. The agent still
+[migrates](#config-migration) whichever file it is given; a config mounted as a
+single file (`-v ./agent-config.json:/data/agent-config.json`) is written in
+place, which needs the mount to be read-write and is not atomic. Mount it `:ro`
+and the agent raises the config alert instead. Whichever source wins, the agent's
 own environment overrides (`SERVER_URL`, `CLIENT_ID`,
 `STATS_INTERVAL_SEC`, … — see `applyEnvOverrides` in `pkg/config/config.go`)
 still apply on top.
@@ -501,9 +636,19 @@ the add-on's options (`pairing_code`); with a config of your own, use `pair` as 
 reads, the entrypoint understands `LOG_LEVEL`, `TRANSPORT_PATH`,
 `MAX_CLOCK_SKEW_SEC`, `ENABLE_SHELL`, `SHELL_IDLE_TIMEOUT_SEC`,
 `ADMIN_ALLOWED_CWDS`, `ADMIN_MAX_CONCURRENT`, `ADMIN_DEFAULT_TIMEOUT_SEC`,
-`REQUIRE_COMMAND_TOKEN`, `COMMAND_TOKEN`, `ENABLE_ALERTS`,
-`ALERTS_SCAN_INTERVAL_SEC` and
+`ENABLE_ALERTS`, `ALERTS_SCAN_INTERVAL_SEC` and
 `DIRBROWSE_ROOTS` (the last is a comma-separated list).
+
+Variables of removed features stop the entrypoint, naming the variable and
+why, while any is set to anything but an empty value:
+
+- `REQUIRE_COMMAND_TOKEN` and `COMMAND_TOKEN`, removed with the command token:
+  every command from the control plane is already authenticated by the
+  connection's command signature.
+- `AGENT_DOCKER_ENABLED` and `AGENT_DOCKER_SOCKET`: the agent no longer
+  manages Docker.
+- `BACKUP_SOURCE_ROOTS` and `BACKUP_DEST_ROOTS`: the agent no longer runs
+  backups.
 
 File access defaults deliberately narrow: only `/data`, plus `/host` when the
 host filesystem is mounted there (`-v /:/host:ro`). Widen it explicitly rather
@@ -529,7 +674,7 @@ When enabled, the agent opens a native WebView window that displays content cont
 
 ### Which Binary to Use
 
-- **Headless binary** (`compute-agent-linux-amd64`, etc.): Use for servers, VMs, containers, or any environment without a display. If kiosk is enabled in config, the agent will log a warning and continue running without kiosk functionality.
+- **Headless binary** (`compute-agent-linux-amd64`, etc.): Use for servers, VMs, containers, or any environment without a display. If kiosk is enabled in config, the agent runs without a kiosk, as it does when a kiosk binary's kiosk cannot start (a missing GUI library, no display); see below.
 
 - **Kiosk binary** (`compute-agent-linux-amd64-kiosk`, etc.): Use for machines with displays where you want kiosk functionality. Requires GUI runtime libraries on Linux.
 
@@ -563,10 +708,18 @@ Add the kiosk configuration to `agent-config.json`:
 | Field | Default | Description |
 | --- | --- | --- |
 | `enabled` | `false` | Enable kiosk mode |
-| `listenAddr` | `127.0.0.1:0` | Local HTTP/WS server address (ephemeral port by default) |
+| `listenAddr` | `127.0.0.1:0` | Local HTTP/WS server address (ephemeral port by default). Must not be empty: an empty address would listen on every interface, so write `0.0.0.0:<port>` if that is what you want |
 | `fullscreen` | `false` | Open window in fullscreen mode |
 | `defaultKind` | `page` | What to display on a cold start: `page`, `dashboard`, or `blank` |
 | `defaultLayout` | `system` | Page layout used when `defaultKind` is `page` |
+
+A setting above the kiosk cannot use stops the agent at start. A kiosk that is
+enabled but cannot start, because this binary has no kiosk or because it failed
+to start, does not: the agent logs the reason at error level and runs without
+it, and its `kiosk` capability, in every stats sample, is `unavailable` with
+that reason as its `detail`, such as `kiosk.enabled is on but the kiosk could
+not start: kiosk mode requires CGO; rebuild with CGO_ENABLED=1`. The control
+plane keeps that `detail`; the dashboard does not show it yet.
 
 ### What the kiosk shows across restarts
 
@@ -601,9 +754,19 @@ It can also switch the agent between the headless and kiosk variants. The status
 
 ## Updating
 
-A release build checks GitHub for a newer release each time it connects to the control plane, and installs it. Builds with `dev` in the version skip this check. The control plane can also ask an agent to update or to switch variants; its `/github-version-release` webhook, which the release workflow can notify, sends that request to every connected agent.
+A release build checks GitHub for a newer release each time it connects to the control plane, and installs it. Builds with `dev` in the version skip this check. `updateCheckEnabled` does not turn this off: it covers OS update checks only. The control plane can also ask an agent to update or to switch variants; its `/github-version-release` webhook, which the release workflow can notify, sends that request to every connected agent.
 
 Either way the agent downloads the latest release for its platform, checks it against the release's `checksums.txt`, swaps the binary and restarts. A release without that file is refused. It needs write access to its own binary and install directory.
+
+Before the swap, the agent copies the new binary next to its own as `<binary>.new` (`<binary>.new.exe` on Windows) and runs it as `<binary>.new --check-config --config <path>`, with the agent's own config path and environment, the ones the new binary would be started with. If that exits non-zero, does not finish within 30 seconds, or cannot be started, the update is refused: the running binary stays in place, the copy is removed, and the agent logs the refusal at error level and reports it to the control plane with error `preflight` and the new binary's stderr (first 4 KiB) as the detail, in an `agent_update_result` (a `variant_switch_result` for a variant switch). A failed update started on connect is reported the same way. Releases without `--check-config` (v0.0.60 and earlier, and v0.0.63) exit non-zero on the unknown flag, so an agent never installs one of them.
+
+`compute-agent --check-config [--config PATH]` exits 0 if a start of this binary would accept the config, or 1 with the reason a start would give on stderr. It writes nothing and starts nothing. It makes the refusals a start makes before the agent runs, in the same order and through the same code:
+
+- loading the config: the file read and parsed over the defaults, the environment overrides, validation, and working out the file's [migration](#config-migration). An older file with keys this release no longer reads (such as `admin.requireToken`, `admin.commandToken` or the `docker` section) is accepted as a start accepts it, but not rewritten; the next start migrates it. The message is `failed to load config: <reason>`.
+- the logging level, as `failed to init logger: <reason>`. The config loader refuses the same levels first, so in practice this message comes from the loader.
+- each subsystem's own check on the settings it reads: the allowlist mode, the admin runner (limits, allowlist entries, trusted signers), the control-plane connection (the `serverUrl` must parse; `heartbeatIntervalSec`, `pongTimeoutSec` and `transport.maxClockSkewSec` must still be positive as durations), telemetry and alerts (`statsIntervalSec` likewise, and `updateCheckIntervalHours` when `updateCheckEnabled` is on), and the kiosk settings when `kiosk.enabled` is on. The message is `startup failed: <reason>`, the error a start logs as `startup failed`.
+
+What a start only finds by acquiring something is not checked, because checking it would mean doing it: whether the log file (`logging.file` or `LOG_FILE`) and its directory can be created and opened, whether the kiosk can start, whether direct mode is configured well enough to start, and whether the kiosk and direct-mode listeners can bind. A kiosk or direct mode that cannot start leaves the agent running without it, so a start accepts those configs and so does `--check-config`. A listener that cannot bind stops the running agent with an error; `--check-config` does not see that.
 
 ## Licence
 

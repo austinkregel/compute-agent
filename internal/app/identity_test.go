@@ -86,7 +86,7 @@ func (m *machine) start() *Agent {
 	if err != nil {
 		m.t.Fatal(err)
 	}
-	agent, err := New(cfg, log)
+	agent, err := New(cfg, m.path("agent-config.json"), log)
 	if err != nil {
 		m.t.Fatal(err)
 	}

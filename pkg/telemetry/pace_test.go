@@ -82,7 +82,12 @@ func TestStatsRightAfterWaking(t *testing.T) {
 
 	log, _ := logging.New(logging.Options{Level: "error"})
 	emitter := &lockedEmitter{}
-	pub := NewPublisher(&config.Config{StatsIntervalSec: 3600}, log, emitter)
+	cfg := config.Defaults()
+	cfg.StatsIntervalSec = 3600
+	pub, err := NewPublisher(&cfg, log, emitter)
+	if err != nil {
+		t.Fatal(err)
+	}
 	pub.SharedSecretPresent = func() bool { return true }
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})

@@ -89,3 +89,13 @@ func TestReadWindowsOHMTemperatures_HTTPFailure(t *testing.T) {
 		t.Fatalf("expected error for non-200 response")
 	}
 }
+
+// A port that is not one is refused, naming the setting; 0 and below were
+// read as 8085 before.
+func TestReadWindowsOHMTemperatures_RefusesAnInvalidPort(t *testing.T) {
+	for _, port := range []int{0, -1, 65536} {
+		if _, err := readWindowsOHMTemperatures(port); err == nil || !strings.Contains(err.Error(), "openHardwareMonitorPort") {
+			t.Fatalf("readWindowsOHMTemperatures(%d) error = %v, want one naming openHardwareMonitorPort", port, err)
+		}
+	}
+}

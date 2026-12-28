@@ -5,8 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/austinkregel/compute-agent/pkg/config"
 	"github.com/austinkregel/compute-agent/pkg/logging"
+	"github.com/austinkregel/compute-agent/pkg/testutil"
 	"github.com/austinkregel/compute-agent/pkg/transport"
 )
 
@@ -87,20 +87,14 @@ func newTestAgentForLogTail(t *testing.T) *Agent {
 		t.Fatalf("init logger: %v", err)
 	}
 
+	cfg := testutil.Config(t)
+	cfg.Logging.FilePath = ""
+
 	// Create a transport client that won't be connected; Emit will be best-effort.
-	tr, err := transport.New(transport.Config{
-		ServerURL:     "https://example.com",
-		ClientID:      "test-client",
-		AuthToken:     "test-token",
-		Namespace:     "/agents",
-		SocketPath:    "/socket.io",
-		SkipTLSVerify: true,
-	}, log, transport.Handlers{})
+	tr, err := transport.New(transportConfig(cfg), log, transport.Handlers{})
 	if err != nil {
 		t.Fatalf("init transport: %v", err)
 	}
-
-	cfg := &config.Config{Logging: config.LoggingConfig{FilePath: ""}}
 	return &Agent{
 		cfg:       cfg,
 		log:       log,

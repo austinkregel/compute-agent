@@ -31,12 +31,22 @@ func keyedClient(t *testing.T, plane *testutil.ControlPlane, state string, handl
 	}
 	plane.Put("box", &testutil.Machine{Key: public, State: state, Scope: deviceauth.ScopeFull})
 	keys := &Keys{Own: own, Server: plane.Key.Public().(ed25519.PublicKey), Confirmed: true}
-	client, err := New(Config{ServerURL: plane.URL, ClientID: "box", AuthToken: "secret", Keys: func() *Keys { return keys },
-		ReconnectMin: 10 * time.Millisecond, ReconnectMax: 20 * time.Millisecond}, testLog(t), handlers)
+	client, err := New(completed(Config{ServerURL: plane.URL, ClientID: "box", AuthToken: "secret", Keys: func() *Keys { return keys },
+		ReconnectMin: 10 * time.Millisecond, ReconnectMax: 20 * time.Millisecond}), testLog(t), handlers)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return client
+}
+
+// completed sets what the agent's config always has.
+func completed(cfg Config) Config {
+	cfg.SocketPath = "/ws/agent"
+	cfg.HeartbeatInterval, cfg.PongTimeout, cfg.MaxClockSkew = 20*time.Second, 90*time.Second, 5*time.Minute
+	if cfg.ReconnectMin == 0 {
+		cfg.ReconnectMin, cfg.ReconnectMax = time.Second, 30*time.Second
+	}
+	return cfg
 }
 
 func wait(t *testing.T, what string, ok func() bool) {
@@ -149,7 +159,7 @@ func TestKeyRefused(t *testing.T) {
 }
 
 func TestNewRevokedRetryDefault(t *testing.T) {
-	client, err := New(Config{ServerURL: "https://example.com", ClientID: "box", AuthToken: "x"}, nil, Handlers{})
+	client, err := New(completed(Config{ServerURL: "https://example.com", ClientID: "box", AuthToken: "x"}), nil, Handlers{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +229,7 @@ func TestKeyReplay(t *testing.T) {
 	defer srv.Close()
 
 	var ran []string
-	client, err := New(Config{ServerURL: srv.URL, ClientID: "box", Keys: func() *Keys { return &Keys{Own: own, Server: serverPublic, Confirmed: true} }},
+	client, err := New(completed(Config{ServerURL: srv.URL, ClientID: "box", Keys: func() *Keys { return &Keys{Own: own, Server: serverPublic, Confirmed: true} }}),
 		testLog(t), Handlers{ShellClose: func(s ShellClose) { ran = append(ran, s.Session) }})
 	if err != nil {
 		t.Fatal(err)
@@ -260,7 +270,7 @@ func TestKeyHandshakeOrder(t *testing.T) {
 				}
 			}))
 			defer srv.Close()
-			client, err := New(Config{ServerURL: srv.URL, ClientID: "box", Keys: func() *Keys { return &Keys{Own: own, Server: server, Confirmed: true} }},
+			client, err := New(completed(Config{ServerURL: srv.URL, ClientID: "box", Keys: func() *Keys { return &Keys{Own: own, Server: server, Confirmed: true} }}),
 				testLog(t), Handlers{Hello: func() { t.Error("hello") }})
 			if err != nil {
 				t.Fatal(err)
@@ -320,7 +330,7 @@ func commandsInCode(t *testing.T) []string {
 
 func TestReportingOnlyRefusesCommands(t *testing.T) {
 	events := commandsInCode(t)
-	if len(events) < 50 {
+	if len(events) < 35 {
 		t.Fatalf("only %d commands found in the source", len(events))
 	}
 	plane := testutil.NewControlPlane("")

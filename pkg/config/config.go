@@ -4,13 +4,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/austinkregel/compute-agent/pkg/cmdline"
+	"github.com/austinkregel/compute-agent/pkg/fileops"
 	"github.com/austinkregel/compute-agent/pkg/identity"
+	"github.com/austinkregel/compute-agent/pkg/sysalerts"
 	"github.com/austinkregel/compute-agent/pkg/terminal"
 )
 
@@ -27,8 +32,9 @@ type Config struct {
 	ClientID  string `json:"clientId"`
 	ServerURL string `json:"serverUrl"`
 	// AuthToken is the secret that all machines from before docs/DEVICE-IDENTITY.md share. It
-	// is only used to register this machine's own key, and not at all once that is done.
-	AuthToken string `json:"authToken"`
+	// is only used to register this machine's own key, and not at all once that is done. Without
+	// one the key is left out, so that a migration doesn't put it back.
+	AuthToken string `json:"authToken,omitempty"`
 	// IdentityFile holds this machine's key. Default: identity.json beside the config file.
 	// A relative path counts from the config file's folder.
 	IdentityFile string `json:"identityFile"`
@@ -54,7 +60,6 @@ type Config struct {
 	Kiosk          KioskConfig        `json:"kiosk"`
 	Alerts         AlertsConfig       `json:"alerts"`
 	Variant        VariantConfig      `json:"variant"`
-	Docker         DockerConfig       `json:"docker"`
 	DirectMode     DirectModeConfig   `json:"directMode"`
 	Telephony      TelephonyConfig    `json:"telephony"`
 
@@ -125,12 +130,6 @@ type DirectOIDCConfig struct {
 	ProbeIntervalSec int `json:"probeIntervalSec"`
 }
 
-// DockerConfig controls Docker integration and Swarm management.
-type DockerConfig struct {
-	Enabled    bool   `json:"enabled"`
-	SocketPath string `json:"socketPath,omitempty"`
-}
-
 // TelephonyConfig configures the bridge to the Android companion app (see
 // app/README.md) for phone-class agents. Disabled by default — this only
 // makes sense on a device running the companion app alongside the agent.
@@ -199,8 +198,8 @@ type AlertsConfig struct {
 	MaxAlerts int `json:"maxAlerts"`
 	// LookbackHours is how far back to scan on startup. Default: 24.
 	LookbackHours int `json:"lookbackHours"`
-	// Categories filters to specific alert categories. Empty means all.
-	// Supported: kernel_panic, oom, memory, hardware, segfault, disk_io, driver, thermal, watchdog, network
+	// Categories filters to specific alert categories. Empty means all. Each
+	// entry must be one of sysalerts.AllCategories, in any case.
 	Categories []string `json:"categories"`
 }
 
@@ -272,12 +271,10 @@ type AdminConfig struct {
 	// If empty, any request specifying a Cwd will be rejected.
 	AllowedCwds []string `json:"allowedCwds"`
 
-	MaxConcurrent      int    `json:"maxConcurrent"`
-	DefaultTimeoutSec  int    `json:"defaultTimeoutSec"`
-	RequireToken       bool   `json:"requireToken"`
-	CommandToken       string `json:"commandToken"`
-	RateLimitMax       int    `json:"rateLimitMax"`
-	RateLimitWindowSec int    `json:"rateLimitWindowSec"`
+	MaxConcurrent      int `json:"maxConcurrent"`
+	DefaultTimeoutSec  int `json:"defaultTimeoutSec"`
+	RateLimitMax       int `json:"rateLimitMax"`
+	RateLimitWindowSec int `json:"rateLimitWindowSec"`
 }
 
 // TransportConfig controls TLS and socket path options.
@@ -328,53 +325,110 @@ func DefaultPath() string {
 }
 
 // Load reads the config file, deep-merges it over the built-in defaults,
-// applies env overrides, and validates the result.
+// applies env overrides, and validates the result. It never writes the file.
+// A start and --check-config do not call it: they use PlanMigration, which is
+// Load plus working out the file's migration (LoadAndMigrate then writes it).
 //
 // Because we unmarshal the user's JSON into a pre-populated struct, any
 // fields absent from the file keep their default values. This prevents
 // configuration drift when new fields are added across releases.
 func Load(path string) (*Config, error) {
-	cfg, err := Read(path)
+	cfg, _, err := load(path)
+	return cfg, err
+}
+
+func load(path string) (*Config, loadedFile, error) {
+	cfg, file, err := read(path)
 	if err != nil {
-		return nil, err
+		return nil, loadedFile{}, err
 	}
 	if cfg.Identity, err = identity.Load(cfg.IdentityFile); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+		return nil, loadedFile{}, err
 	}
 	if err := cfg.Validate(); err != nil {
-		return nil, err
+		return nil, loadedFile{}, err
 	}
-	return cfg, nil
+	return cfg, file, nil
 }
 
 // Read is Load without the machine's identity, and without checking that the agent can run with
 // what the file says.
 func Read(path string) (*Config, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read config: %w", err)
-	}
-	return parse(path, raw)
+	cfg, _, err := read(path)
+	return cfg, err
 }
 
-// Defaults is what Read gives for a file that says nothing.
-func Defaults(path string) (*Config, error) { return parse(path, []byte("{}")) }
+// ReadMissing is what Read gives for a file that says nothing.
+func ReadMissing(path string) (*Config, error) {
+	cfg, _, err := parse(path, []byte("{}"))
+	return cfg, err
+}
 
-func parse(path string, raw []byte) (*Config, error) {
+func read(path string) (*Config, loadedFile, error) {
+	raw, version, err := readVersion(path)
+	if err != nil {
+		return nil, loadedFile{}, fmt.Errorf("read config: %w", err)
+	}
+	cfg, migrated, err := parse(path, raw)
+	if err != nil {
+		return nil, loadedFile{}, err
+	}
+	return cfg, loadedFile{raw: raw, version: version, migrated: migrated}, nil
+}
+
+// readVersion reads a file, and gives the fileops.Version of what it read.
+func readVersion(path string) (raw []byte, version string, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, "", err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, "", err
+	}
+	raw, err = io.ReadAll(f)
+	return raw, fileops.Version(info), err
+}
+
+// parse gives the config that raw is, and what a migrated file holds.
+func parse(path string, raw []byte) (*Config, []byte, error) {
 	cfg := defaultConfig()
 	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return nil, fmt.Errorf("parse config: %w", err)
+		return nil, nil, fmt.Errorf("parse config: %w", err)
 	}
-	cfg.applyEnvOverrides()
+	// Unmarshal leaves a field's default in place for a null, which would
+	// pass the default off as the file's value.
+	if err := rejectNulls(raw); err != nil {
+		return nil, nil, err
+	}
+	// A revoked release key gives way to its successor, in memory and, by
+	// migration, in the file.
+	signers, _, err := rotateRevokedSigners(cfg.Admin.TrustedSigners)
+	if err != nil {
+		return nil, nil, err
+	}
+	cfg.Admin.TrustedSigners = signers
+	// What a migrated file holds: the file over the defaults, taken before
+	// anything from the environment or derived from other fields is applied.
+	migrated, err := encodeConfig(cfg)
+	if err != nil {
+		return nil, nil, fmt.Errorf("encode config: %w", err)
+	}
+	if err := cfg.applyEnvOverrides(); err != nil {
+		return nil, nil, fmt.Errorf("environment: %w", err)
+	}
 	cfg.applyPostMerge()
 	cfg.Path = path
 	if !filepath.IsAbs(cfg.IdentityFile) {
 		cfg.IdentityFile = filepath.Join(filepath.Dir(path), cfg.IdentityFile)
 	}
-	return &cfg, nil
+	return &cfg, migrated, nil
 }
 
-// Validate ensures the minimum viable fields are set.
+// Validate ensures the minimum viable fields are set, and that no value is one
+// the agent could only run on by putting a default in its place: such a value
+// is refused, naming its key, never replaced.
 func (c *Config) Validate() error {
 	switch {
 	case strings.TrimSpace(c.ClientID) == "":
@@ -400,7 +454,129 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("shell.passwordless: %q is a pattern; it takes the names of accounts", account)
 		}
 	}
+	return c.validateValues()
+}
+
+// validateValues refuses values that the code reading them would otherwise
+// replace by a default, or could not run on at all.
+func (c *Config) validateValues() error {
+	for _, f := range []struct {
+		key   string
+		value int64
+	}{
+		{"statsIntervalSec", int64(c.StatsIntervalSec)},
+		{"heartbeatIntervalSec", int64(c.HeartbeatIntervalSec)},
+		{"pongTimeoutSec", int64(c.PongTimeoutSec)},
+		{"updateCheckIntervalHours", int64(c.UpdateCheckIntervalHours)},
+		{"admin.maxConcurrent", int64(c.Admin.MaxConcurrent)},
+		{"admin.defaultTimeoutSec", int64(c.Admin.DefaultTimeoutSec)},
+		{"transport.maxClockSkewSec", int64(c.Transport.MaxClockSkewSec)},
+		{"alerts.scanIntervalSec", int64(c.Alerts.ScanIntervalSec)},
+		{"alerts.maxAlerts", int64(c.Alerts.MaxAlerts)},
+		{"alerts.lookbackHours", int64(c.Alerts.LookbackHours)},
+		{"directMode.maxConns", int64(c.DirectMode.MaxConns)},
+		{"directMode.maxUploadBytes", c.DirectMode.MaxUploadBytes},
+		{"directMode.oidc.probeIntervalSec", int64(c.DirectMode.OIDC.ProbeIntervalSec)},
+	} {
+		if f.value <= 0 {
+			return fmt.Errorf("%s must be greater than 0, got %d", f.key, f.value)
+		}
+	}
+	for _, f := range []struct {
+		key   string
+		value int
+		what  string
+	}{
+		{"statsIntervalBatterySec", c.StatsIntervalBatterySec, "0 is the same as statsIntervalSec"},
+		{"admin.rateLimitMax", c.Admin.RateLimitMax, "0 turns rate limiting off"},
+		{"shell.idleTimeoutSec", c.Shell.IdleTimeoutSec, "0 keeps idle shells open"},
+	} {
+		if f.value < 0 {
+			return fmt.Errorf("%s must not be negative (%s), got %d", f.key, f.what, f.value)
+		}
+	}
+	if c.Admin.RateLimitMax > 0 && c.Admin.RateLimitWindowSec <= 0 {
+		return fmt.Errorf("admin.rateLimitWindowSec must be greater than 0 while admin.rateLimitMax is set, got %d", c.Admin.RateLimitWindowSec)
+	}
+	// An unknown name matches no alert, so the list would hide alerts its
+	// author meant to see. Compared as sysalerts matches the list.
+	for i, name := range c.Alerts.Categories {
+		if !sysalerts.KnownCategory(name) {
+			return fmt.Errorf("alerts.categories[%d]: %q is not one of %q (case does not matter; surrounding space does)", i, name, sysalerts.AllCategories())
+		}
+	}
+	// net.Listen reads an empty address as every interface on a random port;
+	// whoever wants that writes it ("0.0.0.0:0"), so empty is never a guess.
+	if strings.TrimSpace(c.Kiosk.ListenAddr) == "" {
+		return errors.New(`kiosk.listenAddr must not be empty (an empty address listens on every interface; write "0.0.0.0:<port>" for that, or "127.0.0.1:0" for the local default)`)
+	}
+	// A signer the runner cannot read would leave the host trusting fewer keys
+	// than its file lists; pkg/admin refuses it too, and this names it at load.
+	for i, entry := range c.Admin.TrustedSigners {
+		if _, ok, err := ParseSigner(entry); err != nil || !ok {
+			reason := "it is empty"
+			if err != nil {
+				reason = err.Error()
+			}
+			return fmt.Errorf("admin.trustedSigners[%d] is not a minisign public key: %s", i, reason)
+		}
+	}
+	// An entry the runner cannot read as a command would leave the host
+	// permitting fewer commands than its file lists; pkg/admin refuses it
+	// too, and this names it at load. Read as pkg/admin reads it: surrounding
+	// space trimmed first. A blank entry names no command, so it neither
+	// widens nor narrows the list.
+	for i, entry := range c.Admin.Allowed {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		argv, err := cmdline.Split(entry)
+		if err != nil {
+			return fmt.Errorf("admin.allowedCommands[%d] %q cannot be read as a command: %v", i, entry, err)
+		}
+		if len(argv) == 0 {
+			return fmt.Errorf("admin.allowedCommands[%d] %q names no command", i, entry)
+		}
+	}
+	if c.OpenHardwareMonitorPort < 1 || c.OpenHardwareMonitorPort > 65535 {
+		return fmt.Errorf("openHardwareMonitorPort must be a port number (1-65535), got %d", c.OpenHardwareMonitorPort)
+	}
+	for _, f := range []struct{ key, value string }{
+		{"transport.path", c.Transport.Path},
+		{"kiosk.defaultLayout", c.Kiosk.DefaultLayout},
+		{"directMode.oidc.requiredScope", c.DirectMode.OIDC.RequiredScope},
+	} {
+		if strings.TrimSpace(f.value) == "" {
+			return fmt.Errorf("%s must not be empty", f.key)
+		}
+	}
+	for _, f := range []struct {
+		key     string
+		value   string
+		allowed []string
+	}{
+		// Empty is documented as merge, which is also the default.
+		{"admin.allowlistMode", c.Admin.AllowlistMode, []string{"", AllowlistModeMerge, AllowlistModeCPAuthoritative}},
+		// As pkg/logging reads it: case and surrounding space do not matter.
+		{"logging.level", strings.ToLower(strings.TrimSpace(c.Logging.Level)), []string{"debug", "info", "warn", "warning", "error"}},
+		// As pkg/dirbrowse reads it: surrounding space does not matter.
+		{"dirBrowse.sshHostKeyPolicy", strings.TrimSpace(c.DirBrowse.SSHHostKeyPolicy), []string{"known_hosts", "insecure_accept_any"}},
+		{"kiosk.defaultKind", c.Kiosk.DefaultKind, []string{"page", "dashboard", "blank"}},
+	} {
+		if !slices.Contains(f.allowed, f.value) {
+			return fmt.Errorf("%s: %q is not one of %q", f.key, f.value, f.allowed)
+		}
+	}
 	return nil
+}
+
+// Defaults returns the built-in defaults: the value each key takes when a
+// config file leaves it out. It holds no clientId, serverUrl or authToken,
+// which have no default. Code that builds a Config rather than loading one
+// starts from here, so that it runs on the values a loaded config would.
+func Defaults() Config {
+	return defaultConfig()
 }
 
 // defaultConfig returns a Config pre-populated with all built-in defaults.
@@ -430,11 +606,11 @@ func defaultConfig() Config {
 		Admin: AdminConfig{
 			MaxConcurrent:     1,
 			DefaultTimeoutSec: 30,
-			// The Crucible release signing key: a binary carrying a valid
-			// `<path>.minisig` from this key runs regardless of the command
-			// allowlist (see pkg/admin signature trust). Overridable per host via
-			// the config file's admin.trustedSigners.
-			TrustedSigners: []string{"RWQ8+JuRPTjMJNiOAp15pQ5QoMbm5UNuK4ynl05hvL1ePrTLsWsPlinx"},
+			// Used only once rateLimitMax is above 0.
+			RateLimitWindowSec: 60,
+			// The Crucible release signing key (see ReleaseKey). Overridable
+			// per host via the config file's admin.trustedSigners.
+			TrustedSigners: []string{ReleaseKey},
 		},
 		Transport: TransportConfig{
 			Path:            "/ws/agent",
@@ -477,9 +653,6 @@ func defaultConfig() Config {
 		Variant: VariantConfig{
 			Desired: VariantHeadless,
 		},
-		Docker: DockerConfig{
-			Enabled: true,
-		},
 		Telephony: TelephonyConfig{
 			CompanionAddr: "127.0.0.1:47800",
 		},
@@ -501,18 +674,38 @@ func (c *Config) applyPostMerge() {
 		c.Logging.FilePath = env
 	}
 
-	// Rate-limit window defaults to 60s only when a rate limit is configured
-	if c.Admin.RateLimitMax > 0 && c.Admin.RateLimitWindowSec <= 0 {
-		c.Admin.RateLimitWindowSec = 60
-	}
-
 	// Ensure SMBProfiles map is never nil (slice/map zero-values from JSON "null")
 	if c.DirBrowse.SMBProfiles == nil {
 		c.DirBrowse.SMBProfiles = map[string]SMBProfile{}
 	}
 }
 
-func (c *Config) applyEnvOverrides() {
+// applyEnvOverrides lays the environment's overrides over the file. A
+// variable that is set but cannot be read as its setting's type is an error
+// naming it: dropping it would leave the agent running on a value nobody chose.
+func (c *Config) applyEnvOverrides() error {
+	var errs []error
+	envInt := func(name string, dst *int) {
+		if v := os.Getenv(name); v != "" {
+			n, err := parseInt(v)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("%s=%q is not a whole number", name, v))
+				return
+			}
+			*dst = n
+		}
+	}
+	envBool := func(name string, set func(bool)) {
+		if v := os.Getenv(name); v != "" {
+			b, ok := parseEnvBool(v)
+			if !ok {
+				errs = append(errs, fmt.Errorf("%s=%q is not true or false (use true/false, 1/0, yes/no or on/off)", name, v))
+				return
+			}
+			set(b)
+		}
+	}
+
 	if v := os.Getenv("CLIENT_ID"); v != "" {
 		c.ClientID = v
 	}
@@ -529,75 +722,38 @@ func (c *Config) applyEnvOverrides() {
 	if v := os.Getenv("AGENT_MODE"); v != "" {
 		c.Mode = v
 	}
-	if v := os.Getenv("STATS_INTERVAL_SEC"); v != "" {
-		if parsed, err := parseInt(v); err == nil {
-			c.StatsIntervalSec = parsed
-		}
-	}
-	if v := os.Getenv("STATS_INTERVAL_BATTERY_SEC"); v != "" {
-		if parsed, err := parseInt(v); err == nil {
-			c.StatsIntervalBatterySec = parsed
-		}
-	}
-	if v := os.Getenv("HEARTBEAT_INTERVAL_SEC"); v != "" {
-		if parsed, err := parseInt(v); err == nil {
-			c.HeartbeatIntervalSec = parsed
-		}
-	}
-	if v := os.Getenv("UPDATE_CHECK_INTERVAL_HOURS"); v != "" {
-		if parsed, err := parseInt(v); err == nil {
-			c.UpdateCheckIntervalHours = parsed
-		}
-	}
-	if v := os.Getenv("UPDATE_CHECK_ENABLED"); v != "" {
-		if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
-			c.UpdateCheckEnabled = &b
-		}
-	}
-	if v := os.Getenv("PONG_TIMEOUT_SEC"); v != "" {
-		if parsed, err := parseInt(v); err == nil {
-			c.PongTimeoutSec = parsed
-		}
-	}
-	if v := os.Getenv("OHM_PORT"); v != "" {
-		if parsed, err := parseInt(v); err == nil {
-			c.OpenHardwareMonitorPort = parsed
-		}
-	}
+	envInt("STATS_INTERVAL_SEC", &c.StatsIntervalSec)
+	envInt("STATS_INTERVAL_BATTERY_SEC", &c.StatsIntervalBatterySec)
+	envInt("HEARTBEAT_INTERVAL_SEC", &c.HeartbeatIntervalSec)
+	envInt("UPDATE_CHECK_INTERVAL_HOURS", &c.UpdateCheckIntervalHours)
+	envBool("UPDATE_CHECK_ENABLED", func(b bool) { c.UpdateCheckEnabled = &b })
+	envInt("PONG_TIMEOUT_SEC", &c.PongTimeoutSec)
+	envInt("OHM_PORT", &c.OpenHardwareMonitorPort)
 	if v := os.Getenv("ADMIN_ALLOWED_COMMANDS"); v != "" {
 		c.Admin.Allowed = strings.Split(v, ",")
 	}
-	if v := os.Getenv("AGENT_SKIP_TLS_VERIFY"); v != "" {
-		if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
-			c.Transport.SkipTLSVerify = b
-		}
-	}
-	if v := os.Getenv("AGENT_DOCKER_ENABLED"); v != "" {
-		if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
-			c.Docker.Enabled = b
-		}
-	}
-	if v := os.Getenv("AGENT_LOGIN_ENABLED"); v != "" {
-		if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
-			c.Shell.Login = b
-		}
-	}
+	envBool("AGENT_SKIP_TLS_VERIFY", func(b bool) { c.Transport.SkipTLSVerify = b })
+	envBool("AGENT_LOGIN_ENABLED", func(b bool) { c.Shell.Login = b })
 	if v := os.Getenv("AGENT_LOGIN_PASSWORDLESS"); v != "" {
 		c.Shell.Passwordless = strings.Split(v, ",")
 		for i, account := range c.Shell.Passwordless {
 			c.Shell.Passwordless[i] = strings.TrimSpace(account)
 		}
 	}
-	if v := os.Getenv("AGENT_DOCKER_SOCKET"); v != "" {
-		c.Docker.SocketPath = strings.TrimSpace(v)
-	}
+	return errors.Join(errs...)
 }
 
-func (c *Config) UpdateChecksEnabled() bool {
-	if c == nil || c.UpdateCheckEnabled == nil {
-		return true
+// parseEnvBool reads the spellings docker/entrypoint.sh's to_bool accepts,
+// case-insensitively, so a variable the entrypoint renders into the file is
+// read the same way when the agent applies it as an override.
+func parseEnvBool(val string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "1", "true", "yes", "on":
+		return true, true
+	case "0", "false", "no", "off":
+		return false, true
 	}
-	return *c.UpdateCheckEnabled
+	return false, false
 }
 
 func parseInt(val string) (int, error) {
