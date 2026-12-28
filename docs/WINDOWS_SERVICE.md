@@ -17,9 +17,14 @@ working directory defaults to `C:\Windows\System32`, so relative config/log
 paths resolve there.
 
 ```
+compute-agent.exe pair https://your-server --config C:\ProgramData\compute-agent\agent-config.json
 compute-agent.exe service install --config C:\ProgramData\compute-agent\agent-config.json
 compute-agent.exe service start
 ```
+
+`pair` asks for a pairing code from the dashboard and stores the machine's private key in
+`identity.json` beside the config. Windows has no file modes, so let only Administrators and
+SYSTEM read that folder; `C:\ProgramData` lets every user read by default.
 
 `install` registers the service `ComputeAgent` with:
 

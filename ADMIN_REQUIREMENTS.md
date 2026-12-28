@@ -12,6 +12,9 @@ service. Prefer a dedicated account and grant only what a specific feature needs
 
 - **Control-plane connection.** Outbound WSS only; no bind, no privileged
   syscall. Command signature verification is pure userspace.
+- **The machine's identity.** `compute-agent pair` and the agent need to write to
+  the config file's folder. When root pairs, the files go to the owner of the
+  config file, or else of the folder, so that an unprivileged agent can read them.
 - **Core telemetry.** CPU, memory, load, disks, network interfaces, host info —
   all via gopsutil, reading world-readable `/proc` entries on Linux.
 - **Battery and thermal.** `/sys/class/power_supply`, `/sys/class/hwmon`, and
@@ -112,13 +115,19 @@ running as root.
 
 | What | Mode |
 |---|---|
+| `identity.json`, with the machine's private key, and `state.json` | `0600`, atomic rename. Refused if others can read it |
 | Log file and its directory | dir `0700`, file `0600`, rotating at 10 MiB |
 | `~/.ssh` and `authorized_keys` | dir `0700`, file `0600`, atomic rename |
 | Kiosk layout and content stores | `0600`, in the process working directory |
 | Uploaded files | caller-supplied mode, parent directories `0755` |
 | Updated binaries | `0755` |
 
-The agent never writes its own config file; installers do that.
+The agent changes its own config file only to take out `authToken`, the shared secret of older
+machines, once the machine has a key of its own. Everything else in it stays, and so do its mode
+and owner. `compute-agent pair` also sets `clientId` and `serverUrl`.
+
+In [reporting mode](README.md#reporting-mode) it writes only the identity, the state, the log, and
+an update of itself: the archive in the temp folder, then the binary.
 
 ## Platform differences
 
@@ -142,7 +151,7 @@ carry explicit `!android` guards.
 ## Installation
 
 The Linux installer requires root: it installs supervisord through the system
-package manager, creates `/opt/agent`, writes a supervisor program file, and
+package manager, creates `/opt/agent`, registers the machine with a pairing code, writes a supervisor program file, and
 restarts the supervisor. **Supervisord, not systemd, is the supervision
 mechanism** — no systemd unit ships in this repository. systemd is only ever read
 from, for telemetry.
@@ -168,6 +177,8 @@ Privilege- and safety-relevant settings, with defaults:
 
 | Key | Default | Effect |
 |---|---|---|
+| `mode` | `full` | `reporting` refuses every command but `device_state` and `agent_update`, whatever the server says |
+| `identityFile` | `identity.json` beside the config | The machine's private key and the pinned server key |
 | `admin.enableShell` | `false` | Interactive PTY sessions |
 | `shell.login` | `true` | Login terminals, where `admin.enableShell` is on and the agent runs as root |
 | `admin.allowedCommands` | none | **Empty denies everything** |
@@ -193,7 +204,8 @@ it explicitly if the agent runs anywhere untrusted.
 
 Config path is `CLIENT_CONFIG_PATH`, defaulting to `./agent-config.json`. Values
 load as defaults, then the JSON file, then environment overrides:
-`CLIENT_ID`, `SERVER_URL`, `AUTH_TOKEN`, `STATS_INTERVAL_SEC`,
+`CLIENT_ID`, `SERVER_URL`, `AUTH_TOKEN`, `AGENT_IDENTITY_FILE`, `AGENT_MODE`,
+`STATS_INTERVAL_SEC`, `STATS_INTERVAL_BATTERY_SEC`,
 `HEARTBEAT_INTERVAL_SEC`, `UPDATE_CHECK_ENABLED`,
 `UPDATE_CHECK_INTERVAL_HOURS`, `PONG_TIMEOUT_SEC`, `OHM_PORT`,
 `ADMIN_ALLOWED_COMMANDS`, `AGENT_SKIP_TLS_VERIFY`, `AGENT_DOCKER_ENABLED`,
