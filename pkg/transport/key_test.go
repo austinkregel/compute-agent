@@ -111,7 +111,7 @@ func TestKeyRefused(t *testing.T) {
 		defer plane.Set(func(s *testutil.Settings) { *s.Impostor = nil })
 		called := func() { t.Error("the agent talked to the wrong server") }
 		client := keyedClient(t, plane, deviceauth.StateApproved, Handlers{Hello: called, Welcomed: func(DeviceState) { called() }})
-		if err := client.connectOnce(context.Background()); !errors.Is(err, ErrWrongServer) {
+		if err := client.connectOnce(within(t, 5*time.Second)); !errors.Is(err, ErrWrongServer) {
 			t.Errorf("got %v", err)
 		}
 		if err := client.Emit("stats", 1); !errors.Is(err, ErrNotConnected) {
@@ -122,7 +122,7 @@ func TestKeyRefused(t *testing.T) {
 		var revoked []bool
 		client := keyedClient(t, plane, deviceauth.StateApproved, Handlers{Refused: func(r bool) { revoked = append(revoked, r) }})
 		plane.Put("box", nil)
-		if err := client.connectOnce(context.Background()); !errors.Is(err, ErrNotAccepted) {
+		if err := client.connectOnce(within(t, 5*time.Second)); !errors.Is(err, ErrNotAccepted) {
 			t.Errorf("got %v", err)
 		}
 		if !reflect.DeepEqual(revoked, []bool{false}) {
@@ -224,14 +224,14 @@ func TestKeyReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = client.connectOnce(context.Background())
+	_ = client.connectOnce(within(t, 5*time.Second))
 	if !reflect.DeepEqual(ran, []string{"s"}) {
 		t.Errorf("in the same session: %v", ran)
 	}
-	if err := client.connectOnce(context.Background()); !errors.Is(err, ErrWrongServer) {
+	if err := client.connectOnce(within(t, 5*time.Second)); !errors.Is(err, ErrWrongServer) {
 		t.Errorf("an old welcome: %v", err)
 	}
-	_ = client.connectOnce(context.Background())
+	_ = client.connectOnce(within(t, 5*time.Second))
 	if !reflect.DeepEqual(ran, []string{"s"}) {
 		t.Errorf("a command from another session: %v", ran)
 	}
@@ -265,7 +265,7 @@ func TestKeyHandshakeOrder(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := client.connectOnce(context.Background()); err == nil {
+			if err := client.connectOnce(within(t, 5*time.Second)); err == nil {
 				t.Error("no error")
 			}
 		})
@@ -369,4 +369,12 @@ func TestReportingOnlyRefusesCommands(t *testing.T) {
 	if len(want) > 0 {
 		t.Errorf("not refused: %v", want)
 	}
+}
+
+// within bounds a connection that has to end by itself.
+func within(t *testing.T, limit time.Duration) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	t.Cleanup(cancel)
+	return ctx
 }
