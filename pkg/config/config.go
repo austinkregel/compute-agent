@@ -10,19 +10,38 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/austinkregel/compute-agent/pkg/identity"
 	"github.com/austinkregel/compute-agent/pkg/terminal"
+)
+
+// What the agent does, for Config.Mode.
+const (
+	// ModeFull is everything the rest of the configuration allows.
+	ModeFull = "full"
+	// ModeReporting sends metrics, and refuses every command but the update of the agent.
+	ModeReporting = "reporting"
 )
 
 // Config captures all runtime knobs for the Go agent.
 type Config struct {
-	ClientID                 string `json:"clientId"`
-	ServerURL                string `json:"serverUrl"`
-	AuthToken                string `json:"authToken"`
-	StatsIntervalSec         int    `json:"statsIntervalSec"`
-	HeartbeatIntervalSec     int    `json:"heartbeatIntervalSec"`
-	UpdateCheckEnabled       *bool  `json:"updateCheckEnabled"`
-	UpdateCheckIntervalHours int    `json:"updateCheckIntervalHours"`
-	OpenHardwareMonitorPort  int    `json:"openHardwareMonitorPort"`
+	ClientID  string `json:"clientId"`
+	ServerURL string `json:"serverUrl"`
+	// AuthToken is the secret that all machines from before docs/DEVICE-IDENTITY.md share. It
+	// is only used to register this machine's own key, and not at all once that is done.
+	AuthToken string `json:"authToken"`
+	// IdentityFile holds this machine's key. Default: identity.json beside the config file.
+	// A relative path counts from the config file's folder.
+	IdentityFile string `json:"identityFile"`
+	// Mode is ModeFull (default) or ModeReporting.
+	Mode             string `json:"mode"`
+	StatsIntervalSec int    `json:"statsIntervalSec"`
+	// StatsIntervalBatterySec is used instead while the machine runs on battery. 0 is the same
+	// as StatsIntervalSec.
+	StatsIntervalBatterySec  int   `json:"statsIntervalBatterySec"`
+	HeartbeatIntervalSec     int   `json:"heartbeatIntervalSec"`
+	UpdateCheckEnabled       *bool `json:"updateCheckEnabled"`
+	UpdateCheckIntervalHours int   `json:"updateCheckIntervalHours"`
+	OpenHardwareMonitorPort  int   `json:"openHardwareMonitorPort"`
 	// PongTimeoutSec controls when the agent should send proactive pings if idle.
 	// The agent pings once traffic has been quiet for more than half this value.
 	PongTimeoutSec int                `json:"pongTimeoutSec"`
@@ -38,7 +57,19 @@ type Config struct {
 	Docker         DockerConfig       `json:"docker"`
 	DirectMode     DirectModeConfig   `json:"directMode"`
 	Telephony      TelephonyConfig    `json:"telephony"`
+
+	// These are set by Load.
+
+	// Path is the file this was read from.
+	Path string `json:"-"`
+	// Identity is what IdentityFile holds, or nil when there is no such file.
+	Identity *identity.Identity `json:"-"`
+	// AuthTokenFromEnv says that AuthToken comes from the environment.
+	AuthTokenFromEnv bool `json:"-"`
 }
+
+// Reporting tells whether this agent only sends metrics.
+func (c *Config) Reporting() bool { return c.Mode == ModeReporting }
 
 // DirectModeConfig configures the optional inbound listener that lets a trusted
 // IDE client (the rebase desktop app) connect to the agent directly over a
@@ -302,18 +333,42 @@ func DefaultPath() string {
 // fields absent from the file keep their default values. This prevents
 // configuration drift when new fields are added across releases.
 func Load(path string) (*Config, error) {
+	cfg, err := Read(path)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Identity, err = identity.Load(cfg.IdentityFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// Read is Load without the machine's identity, and without checking that the agent can run with
+// what the file says.
+func Read(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read config: %w", err)
 	}
+	return parse(path, raw)
+}
+
+// Defaults is what Read gives for a file that says nothing.
+func Defaults(path string) (*Config, error) { return parse(path, []byte("{}")) }
+
+func parse(path string, raw []byte) (*Config, error) {
 	cfg := defaultConfig()
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
 	cfg.applyEnvOverrides()
 	cfg.applyPostMerge()
-	if err := cfg.Validate(); err != nil {
-		return nil, err
+	cfg.Path = path
+	if !filepath.IsAbs(cfg.IdentityFile) {
+		cfg.IdentityFile = filepath.Join(filepath.Dir(path), cfg.IdentityFile)
 	}
 	return &cfg, nil
 }
@@ -325,8 +380,16 @@ func (c *Config) Validate() error {
 		return errors.New("clientId is required")
 	case strings.TrimSpace(c.ServerURL) == "":
 		return errors.New("serverUrl is required")
-	case strings.TrimSpace(c.AuthToken) == "":
-		return errors.New("authToken is required")
+	case c.Mode != "" && c.Mode != ModeFull && c.Mode != ModeReporting:
+		return fmt.Errorf("mode %q is unknown: it takes %q or %q", c.Mode, ModeFull, ModeReporting)
+	}
+	registered := c.Identity != nil && c.Identity.Stage != identity.StageNew
+	if !registered && strings.TrimSpace(c.AuthToken) == "" {
+		return errors.New("this machine isn't registered with a control plane: run `compute-agent pair <server>` with a pairing code from its dashboard")
+	}
+	// The server knows the machine's key under one name only.
+	if registered && c.Identity.Name != c.ClientID {
+		return fmt.Errorf("clientId is %q, but this machine is registered as %q: change clientId (or CLIENT_ID) back, or pair again with --replace", c.ClientID, c.Identity.Name)
 	}
 	for _, account := range c.Shell.Passwordless {
 		if err := terminal.CheckAccount(account); err != nil {
@@ -352,6 +415,8 @@ func defaultConfig() Config {
 	}
 
 	return Config{
+		IdentityFile:             identity.FileName,
+		Mode:                     ModeFull,
 		StatsIntervalSec:         60,
 		HeartbeatIntervalSec:     20,
 		UpdateCheckEnabled:       &enabled,
@@ -423,6 +488,13 @@ func defaultConfig() Config {
 // applyPostMerge handles cross-field dependencies that can't be expressed as
 // simple static defaults (e.g., one field's default depends on another's value).
 func (c *Config) applyPostMerge() {
+	if c.Mode == "" {
+		c.Mode = ModeFull
+	}
+	if c.IdentityFile == "" {
+		c.IdentityFile = identity.FileName
+	}
+
 	// LOG_FILE env var overrides when no explicit file path was provided
 	if env := os.Getenv("LOG_FILE"); env != "" {
 		c.Logging.FilePath = env
@@ -448,10 +520,22 @@ func (c *Config) applyEnvOverrides() {
 	}
 	if v := os.Getenv("AUTH_TOKEN"); v != "" {
 		c.AuthToken = v
+		c.AuthTokenFromEnv = true
+	}
+	if v := os.Getenv("AGENT_IDENTITY_FILE"); v != "" {
+		c.IdentityFile = v
+	}
+	if v := os.Getenv("AGENT_MODE"); v != "" {
+		c.Mode = v
 	}
 	if v := os.Getenv("STATS_INTERVAL_SEC"); v != "" {
 		if parsed, err := parseInt(v); err == nil {
 			c.StatsIntervalSec = parsed
+		}
+	}
+	if v := os.Getenv("STATS_INTERVAL_BATTERY_SEC"); v != "" {
+		if parsed, err := parseInt(v); err == nil {
+			c.StatsIntervalBatterySec = parsed
 		}
 	}
 	if v := os.Getenv("HEARTBEAT_INTERVAL_SEC"); v != "" {
