@@ -13,6 +13,7 @@ import (
 
 	"github.com/austinkregel/compute-agent/pkg/config"
 	"github.com/austinkregel/compute-agent/pkg/logging"
+	"github.com/austinkregel/compute-agent/pkg/testutil"
 	"github.com/austinkregel/compute-agent/pkg/transport"
 	"github.com/austinkregel/compute-agent/pkg/version"
 )
@@ -46,9 +47,9 @@ func releases(t *testing.T, tag string) (asked func() []string) {
 func updatingAgent(t *testing.T, mode string) *Agent {
 	t.Helper()
 	log, _ := logging.New(logging.Options{Level: "error"})
-	cfg := config.Defaults()
-	cfg.ClientID, cfg.ServerURL, cfg.AuthToken, cfg.Mode = "box", "https://example.com", "t", mode
-	agent, err := New(&cfg, "agent-config.json", log)
+	cfg := testutil.Config(t)
+	cfg.Mode = mode
+	agent, err := New(cfg, "agent-config.json", log)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -37,6 +37,8 @@ func Config(t testing.TB) *config.Config {
 	cfg.ClientID = "test-client"
 	cfg.ServerURL = "https://test.example.com"
 	cfg.AuthToken = "test-token"
+	// An agent that starts with the shared secret makes a key there.
+	cfg.IdentityFile = filepath.Join(t.TempDir(), cfg.IdentityFile)
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("the default test config does not validate: %v", err)
 	}
