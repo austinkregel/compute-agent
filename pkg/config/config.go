@@ -277,13 +277,14 @@ type ShellConfig struct {
 	IdleTimeoutSec int `json:"idleTimeoutSec"`
 
 	// Login lets terminals be opened on the system's login program, for an account the
-	// request names. It also needs admin.enableShell and an agent running as root. They
-	// have no idle timeout, and outlive the agent. Defaults to true.
+	// request names. It also needs admin.enableShell and, except on macOS, an agent running
+	// as root. They have no idle timeout, and outlive the agent. Defaults to true.
 	Login bool `json:"login"`
 
 	// Passwordless names the accounts whose login terminals open without asking for the
 	// password. Whoever may open terminals through the control plane gets into these, as
-	// they do into the agent's own shell. Defaults to none.
+	// they do into the agent's own shell. Defaults to none. An agent on macOS that isn't
+	// root can only do this for its own account, and always does.
 	Passwordless []string `json:"passwordless"`
 }
 

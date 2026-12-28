@@ -240,15 +240,21 @@ A `shell_start` command that names a `user` opens a terminal on the system's own
 program for that account, as a text console does. `login` asks for the password and opens
 the account's session. The agent never falls back to its own shell: where it can't do this
 it says so, in the `login` capability and in the `shell_closed` it answers with. It needs
-`admin.enableShell`, `shell.login` (on by default) and an agent running as root.
+`admin.enableShell`, `shell.login` (on by default) and, on Linux, an agent running as root.
+
+On macOS the agent can also run as an ordinary account, because Apple's `login` is setuid
+root. That account's own terminals then open without a password: whoever may open one already
+gets into the account through the agent's own shell. `login` asks for the password of every
+other account, also of those in `shell.passwordless`, which only root can vouch for. The
+sockets are in `~/.compute-agent/terminals`.
 
 Some accounts have no password, such as root on many servers, and then nobody can answer
 `login`. Name those in `shell.passwordless`, for example `["root"]`: the agent then starts
 `login -f`, as a text console does that logs in by itself. The rest stays the same: it is
 still the account's own login session. The control plane's sign-in is all that protects these
 accounts, so leave out any that its administrators shouldn't get into. They can already get
-into the account the agent runs as, through its own shell. The list is empty by
-default and read only from this machine's own config, and the agent logs who opened what. An
+into the account the agent runs as, through its own shell. The list is empty by default and
+read only from this machine's own config, and the agent logs who opened what. An
 entry that can't be an account's name stops the agent from starting. The `login` capability
 names the accounts in `meta.passwordless`.
 
