@@ -21,6 +21,7 @@ import (
 	"github.com/austinkregel/compute-agent/pkg/admin"
 	"github.com/austinkregel/compute-agent/pkg/capability"
 	"github.com/austinkregel/compute-agent/pkg/config"
+	"github.com/austinkregel/compute-agent/pkg/deviceauth"
 	"github.com/austinkregel/compute-agent/pkg/dirbrowse"
 	"github.com/austinkregel/compute-agent/pkg/docker"
 	"github.com/austinkregel/compute-agent/pkg/fileops"
@@ -148,7 +149,7 @@ func New(cfg *config.Config, log *logging.Logger) (*Agent, error) {
 		Disconnected: agent.terminals.DetachAll,
 
 		Welcomed:         agent.identity.welcomed,
-		DeviceState:      agent.identity.deviceState,
+		DeviceState:      agent.handleDeviceState,
 		Refused:          agent.identity.refused,
 		IdentityOffer:    agent.identity.offered,
 		IdentityAccepted: agent.identity.accepted,
@@ -435,6 +436,15 @@ func (a *Agent) handleHello() {
 	}
 	// Check for updates immediately if internet is available.
 	go a.checkForUpdates()
+}
+
+// handleDeviceState follows when an administrator approves this machine or changes what it may do.
+func (a *Agent) handleDeviceState(said transport.DeviceState) {
+	a.identity.deviceState(said)
+	// What handleHello sent, the server doesn't take from a machine that isn't approved for it.
+	if !a.cfg.Reporting() && said.State == deviceauth.StateApproved && said.Scope == deviceauth.ScopeFull {
+		a.emitVariantStatus()
+	}
 }
 
 // emitVariantStatus sends the current variant information to the server.

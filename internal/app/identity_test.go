@@ -353,6 +353,11 @@ func TestStates(t *testing.T) {
 	if s, _ := identity.LoadState(m.path("state.json")); s.Scope != deviceauth.ScopeReporting || s.Name != "box" || s.At == 0 {
 		t.Errorf("state.json: %+v", s)
 	}
+	// The server drops this until the machine is approved for everything, so it has to come again.
+	eventually(t, "said at the start", func() bool { return len(plane.Messages("variant_status")) > 0 })
+	before := len(plane.Messages("variant_status"))
+	command(deviceauth.StateApproved, deviceauth.ScopeFull)
+	eventually(t, "said again", func() bool { return len(plane.Messages("variant_status")) == before+1 })
 	known := plane.Machine("box")
 	known.State = deviceauth.StateRevoked
 	plane.Put("box", known)
