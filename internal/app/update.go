@@ -19,10 +19,18 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/austinkregel/compute-agent/pkg/version"
 )
 
 // exitCodeRestart signals the supervisor to restart the agent on the new binary.
 const exitCodeRestart = 10
+
+// officialRepo is where the agent's own releases are.
+const officialRepo = "austinkregel/compute-agent"
+
+// githubAPI is another address in tests only.
+var githubAPI = "https://api.github.com"
 
 type updateResult struct {
 	OK      bool
@@ -42,19 +50,97 @@ type ghAsset struct {
 	BrowserDownloadURL string `json:"browser_download_url"`
 }
 
+// checkForUpdates installs the newest official release if it is newer than this one.
+func (a *Agent) checkForUpdates() {
+	result := a.updateIfNewer(a.ctxOrBackground())
+	switch {
+	case result.OK:
+	case result.Error == "not_newer", result.Error == "dev_build":
+		a.log.Debug("no update", "reason", result.Error, "version", version.Version)
+	case result.Error == "resolve_release":
+		a.log.Debug("update check skipped", "reason", "no internet or GitHub unavailable", "error", result.Detail)
+	default:
+		a.log.Warn("auto-update failed", "tag", result.Tag, "error", result.Error, "detail", result.Detail)
+	}
+}
+
+func (a *Agent) updateIfNewer(ctx context.Context) updateResult {
+	current := version.Version
+	// Builds of a developer are not replaced by releases.
+	if strings.Contains(current, "dev") {
+		return updateResult{OK: false, Error: "dev_build", Detail: "this is a development build: " + current}
+	}
+	resolveCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	tag, archiveName, archiveURL, checksumsURL, err := resolveLatestAsset(resolveCtx, officialRepo, "", "")
+	if err != nil {
+		return updateResult{OK: false, Error: "resolve_release", Detail: err.Error()}
+	}
+	if !version.IsNewer(tag, current) {
+		return updateResult{OK: false, Tag: tag, Error: "not_newer", Detail: "this is " + current}
+	}
+	a.log.Info("update available", "current", current, "latest", tag)
+	return a.installAsset(ctx, tag, archiveName, archiveURL, checksumsURL)
+}
+
+// runUpdateChecks looks for a newer release from time to time: a connection can last for weeks.
+func (a *Agent) runUpdateChecks(ctx context.Context) {
+	hours := a.cfg.UpdateCheckIntervalHours
+	if hours <= 0 {
+		hours = 12
+	}
+	ticker := time.NewTicker(time.Duration(hours) * time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			a.checkForUpdates()
+		}
+	}
+}
+
+// emitUpdateResult is best effort. After an update on Unix it doesn't run: the new agent does.
+func (a *Agent) emitUpdateResult(repo string, result updateResult) {
+	_ = a.transport.Emit("agent_update_result", map[string]any{
+		"ok":      result.OK,
+		"repo":    repo,
+		"tag":     result.Tag,
+		"variant": result.Variant,
+		"error":   result.Error,
+		"detail":  result.Detail,
+		"ts":      time.Now().UTC().Format(time.RFC3339Nano),
+	})
+}
+
 // trySelfUpdate downloads and installs a new agent binary.
 // If desiredVariant is non-empty, it downloads that variant instead of the current one.
 func (a *Agent) trySelfUpdate(ctx context.Context, repo string, desiredTag string, desiredVariant string) updateResult {
+	tag, archiveName, archiveURL, checksumsURL, err := resolveLatestAsset(ctx, repo, desiredTag, desiredVariant)
+	if err != nil {
+		return updateResult{OK: false, Tag: desiredTag, Variant: desiredVariant, Error: "resolve_release", Detail: err.Error()}
+	}
+	return a.installAsset(ctx, tag, archiveName, archiveURL, checksumsURL)
+}
+
+// installAsset downloads what resolveLatestAsset found, checks it, and restarts the agent on it.
+func (a *Agent) installAsset(ctx context.Context, tag, archiveName, archiveURL, checksumsURL string) updateResult {
+	if !a.updating.TryLock() {
+		return updateResult{OK: false, Tag: tag, Error: "busy", Detail: "an update is running already"}
+	}
+	defer a.updating.Unlock()
+
+	// Nothing else says that the download is what was released.
+	if checksumsURL == "" {
+		return updateResult{OK: false, Tag: tag, Error: "checksum", Detail: fmt.Sprintf("release %s has no checksums.txt, so it can't be checked", tag)}
+	}
+
 	exePath, err := os.Executable()
 	if err != nil {
 		return updateResult{OK: false, Error: "executable", Detail: err.Error()}
 	}
 	exePath, _ = filepath.EvalSymlinks(exePath)
-
-	tag, archiveName, archiveURL, checksumsURL, err := resolveLatestAsset(ctx, repo, desiredTag, desiredVariant)
-	if err != nil {
-		return updateResult{OK: false, Tag: desiredTag, Variant: desiredVariant, Error: "resolve_release", Detail: err.Error()}
-	}
 
 	a.log.Info("downloading agent release asset", "tag", tag, "asset", archiveName)
 	tmpDir, err := os.MkdirTemp("", "compute-agent-update-*")
@@ -68,10 +154,8 @@ func (a *Agent) trySelfUpdate(ctx context.Context, repo string, desiredTag strin
 		return updateResult{OK: false, Tag: tag, Error: "download", Detail: err.Error()}
 	}
 
-	if checksumsURL != "" {
-		if err := verifyArchiveChecksum(ctx, checksumsURL, archiveName, archivePath); err != nil {
-			return updateResult{OK: false, Tag: tag, Error: "checksum", Detail: err.Error()}
-		}
+	if err := verifyArchiveChecksum(ctx, checksumsURL, archiveName, archivePath); err != nil {
+		return updateResult{OK: false, Tag: tag, Error: "checksum", Detail: err.Error()}
 	}
 
 	newBinPath := filepath.Join(tmpDir, "compute-agent.new")
@@ -165,7 +249,7 @@ func resolveLatestAsset(ctx context.Context, repo string, desiredTag string, var
 	if repo == "" {
 		return "", "", "", "", errors.New("repo required")
 	}
-	api := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
+	api := fmt.Sprintf("%s/repos/%s/releases/latest", githubAPI, repo)
 	rel, err := fetchGitHubRelease(ctx, api)
 	if err != nil {
 		return "", "", "", "", err

@@ -59,6 +59,10 @@ type Capability interface {
 // result for each. It does not run its own goroutine; callers drive probing
 // (ProbeAll once at startup, RefreshDynamic on each telemetry tick).
 type Registry struct {
+	// Replace, when set, gives what is registered instead of each capability. Set it before
+	// the first one is registered.
+	Replace func(Capability) Capability
+
 	mu    sync.RWMutex
 	caps  []Capability
 	cache map[string]Info
@@ -73,6 +77,9 @@ func New() *Registry {
 func (r *Registry) Register(c Capability) {
 	if r == nil || c == nil {
 		return
+	}
+	if r.Replace != nil {
+		c = r.Replace(c)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()

@@ -86,6 +86,8 @@ type Agent struct {
 	direct    *directserver.Server
 	caps      *capability.Registry
 	telephony *telephony.Manager
+	identity  *identityKeeper
+	updating  sync.Mutex // held while an update is installed
 
 	ctx context.Context
 
@@ -126,15 +128,31 @@ func New(cfg *config.Config, log *logging.Logger) (*Agent, error) {
 		OnClosed: agent.emitShellClosed,
 	})
 
-	agent.terminals = terminal.NewManager(cfg.Admin.EnableShell && cfg.Shell.Login, cfg.Shell.Passwordless, terminal.Callbacks{
+	// In reporting mode nothing is started that acts on this machine or lets anybody in, and
+	// the transport refuses the commands for it.
+	reporting := cfg.Reporting()
+	if reporting {
+		agent.caps.Replace = onlyReported
+	}
+
+	agent.terminals = terminal.NewManager(cfg.Admin.EnableShell && cfg.Shell.Login && !reporting, cfg.Shell.Passwordless, terminal.Callbacks{
 		Attached: agent.emitTerminalAttached,
 		Output:   agent.emitTerminalOutput,
 		Ended:    agent.emitShellClosed,
 	})
 
+	agent.identity = newIdentityKeeper(cfg, log.With("component", "identity"))
+
 	handlers := transport.Handlers{
-		Hello:           agent.handleHello,
-		Disconnected:    agent.terminals.DetachAll,
+		Hello:        agent.handleHello,
+		Disconnected: agent.terminals.DetachAll,
+
+		Welcomed:         agent.identity.welcomed,
+		DeviceState:      agent.identity.deviceState,
+		Refused:          agent.identity.refused,
+		IdentityOffer:    agent.identity.offered,
+		IdentityAccepted: agent.identity.accepted,
+
 		AdminRun:        agent.handleAdminRun,
 		ShellStart:      agent.handleShellStart,
 		ShellAttach:     agent.handleShellAttach,
@@ -201,13 +219,17 @@ func New(cfg *config.Config, log *logging.Logger) (*Agent, error) {
 		HeartbeatInterval: time.Duration(cfg.HeartbeatIntervalSec) * time.Second,
 		PongTimeout:       time.Duration(cfg.PongTimeoutSec) * time.Second,
 		MaxClockSkew:      time.Duration(cfg.Transport.MaxClockSkewSec) * time.Second,
+		Keys:              agent.identity.keys(),
+		ReportingOnly:     reporting,
 	}, log.With("component", "transport"), handlers)
 	if err != nil {
 		return nil, fmt.Errorf("transport: %w", err)
 	}
 	t.CapabilityGate = agent.caps.Has
+	agent.identity.emit, agent.identity.reconnect = t.Emit, t.Reconnect
 
 	pub := telemetry.NewPublisher(cfg, log.With("component", "telemetry"), t)
+	pub.SharedSecretPresent = agent.identity.sharedSecretPresent
 
 	// Wire Docker client if enabled
 	var dc *docker.Client
@@ -228,7 +250,7 @@ func New(cfg *config.Config, log *logging.Logger) (*Agent, error) {
 	agent.caps.Register(newSunshineCap(cfg.ServerURL))
 
 	// Wire the Android companion app bridge if enabled (phone-class agents only).
-	if cfg.Telephony.Enabled {
+	if cfg.Telephony.Enabled && !reporting {
 		agent.telephony = telephony.NewManager(
 			telephony.Config{
 				CompanionAddr:  cfg.Telephony.CompanionAddr,
@@ -251,7 +273,7 @@ func New(cfg *config.Config, log *logging.Logger) (*Agent, error) {
 	agent.admin = adminRunner
 
 	// Initialize kiosk subsystem if enabled
-	if cfg.Kiosk.Enabled {
+	if cfg.Kiosk.Enabled && !reporting {
 		if !kiosk.IsAvailable() {
 			log.Warn("kiosk mode requested but not available in this binary",
 				"hint", "use the kiosk variant binary (-kiosk) or rebuild with CGO_ENABLED=1")
@@ -283,7 +305,7 @@ func New(cfg *config.Config, log *logging.Logger) (*Agent, error) {
 	// Optional inbound listener for direct IDE connections. Misconfiguration is
 	// non-fatal: log and leave it disabled so the control-plane path still runs.
 	var directStartErr error
-	if cfg.DirectMode.Enabled {
+	if cfg.DirectMode.Enabled && !reporting {
 		ds, err := directserver.New(cfg, log.With("component", "directmode"))
 		if err != nil {
 			log.Error("direct mode enabled but misconfigured; not starting", "error", err)
@@ -324,6 +346,9 @@ func New(cfg *config.Config, log *logging.Logger) (*Agent, error) {
 	return agent, nil
 }
 
+// stopWithin is how long a stopping agent waits for its connection and its telemetry to end.
+const stopWithin = 5 * time.Second
+
 // Run launches the long-lived agent event loop.
 func (a *Agent) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
@@ -333,11 +358,28 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	errCh := make(chan error, 4)
 
-	go func() { errCh <- a.transport.Run(ctx) }()
-	go func() { errCh <- a.telemetry.Run(ctx) }()
+	var loops sync.WaitGroup
+	loops.Add(2)
+	go func() { defer loops.Done(); errCh <- a.transport.Run(ctx) }()
+	go func() { defer loops.Done(); errCh <- a.telemetry.Run(ctx) }()
+	defer func() {
+		// They may be storing what the server just said about this machine.
+		cancel()
+		ended := make(chan struct{})
+		go func() { defer close(ended); loops.Wait() }()
+		select {
+		case <-ended:
+		case <-time.After(stopWithin):
+			a.log.Warn("stopping without waiting any longer for what still runs")
+		}
+	}()
 
-	go a.runDockerEventWatcher()
-	go a.runContainerMetricsEmitter()
+	if a.cfg.Reporting() {
+		go a.runUpdateChecks(ctx)
+	} else {
+		go a.runDockerEventWatcher()
+		go a.runContainerMetricsEmitter()
+	}
 
 	if a.direct != nil {
 		go func() {
@@ -388,9 +430,11 @@ func (a *Agent) handleHello() {
 		a.telemetry.EmitNow()
 	}
 	// Emit variant status so dashboard knows what this agent is capable of
-	a.emitVariantStatus()
+	if !a.cfg.Reporting() {
+		a.emitVariantStatus()
+	}
 	// Check for updates immediately if internet is available.
-	go a.checkForUpdatesOnConnect()
+	go a.checkForUpdates()
 }
 
 // emitVariantStatus sends the current variant information to the server.
@@ -410,48 +454,6 @@ func (a *Agent) emitVariantStatus() {
 
 	if err := a.transport.Emit("variant_status", status); err != nil {
 		a.log.Debug("failed to emit variant_status", "error", err)
-	}
-}
-
-// checkForUpdatesOnConnect checks for agent updates when connecting to the server.
-// It only runs if internet connectivity is available and the agent is outdated.
-func (a *Agent) checkForUpdatesOnConnect() {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	currentVersion := version.Version
-	// Skip update check for dev builds unless explicitly needed
-	if currentVersion == "0.1.0-dev" || strings.Contains(currentVersion, "dev") {
-		a.log.Debug("skipping update check for dev build", "version", currentVersion)
-		return
-	}
-
-	// Default repo for agent updates
-	repo := "austinkregel/compute-agent"
-
-	// Use resolveLatestAsset to check for latest version (it handles GitHub API calls)
-	// We pass empty desiredTag and variant to get the latest release for the current variant
-	// Note: resolveLatestAsset is in update.go (same package, so we can call it directly)
-	latestTag, _, _, _, err := resolveLatestAsset(ctx, repo, "", "")
-	if err != nil {
-		// No internet or GitHub unavailable - silently skip
-		a.log.Debug("update check skipped", "reason", "no internet or GitHub unavailable", "error", err)
-		return
-	}
-
-	if latestTag == "" {
-		return
-	}
-
-	if !version.IsNewer(latestTag, currentVersion) {
-		a.log.Debug("agent is up to date", "version", currentVersion)
-		return
-	}
-
-	a.log.Info("update available", "current", currentVersion, "latest", latestTag)
-	result := a.trySelfUpdate(ctx, repo, latestTag, "")
-	if !result.OK {
-		a.log.Warn("auto-update failed", "tag", latestTag, "error", result.Error, "detail", result.Detail)
 	}
 }
 
@@ -622,9 +624,15 @@ func (a *Agent) handleSyncKeys(msg transport.SyncKeysRequest) {
 func (a *Agent) handleAgentUpdate(msg transport.UpdateAgentRequest) {
 	// Run update asynchronously; downloading/extracting can take time.
 	go func() {
+		if a.cfg.Reporting() {
+			// Whatever the server names, it only gets to say when.
+			a.log.Info("agent update requested")
+			a.emitUpdateResult(officialRepo, a.updateIfNewer(a.ctxOrBackground()))
+			return
+		}
 		repo := strings.TrimSpace(msg.Repo)
 		if repo == "" {
-			repo = "austinkregel/compute-agent"
+			repo = officialRepo
 		}
 		tag := strings.TrimSpace(msg.Tag)
 		variant := strings.TrimSpace(msg.Variant)
@@ -632,16 +640,7 @@ func (a *Agent) handleAgentUpdate(msg transport.UpdateAgentRequest) {
 		a.log.Info("agent update requested", "repo", repo, "tag", tag, "variant", variant)
 		result := a.trySelfUpdate(a.ctxOrBackground(), repo, tag, variant)
 
-		// Best-effort result emit. If we successfully exec() on unix, this won't run.
-		_ = a.transport.Emit("agent_update_result", map[string]any{
-			"ok":      result.OK,
-			"repo":    repo,
-			"tag":     result.Tag,
-			"variant": result.Variant,
-			"error":   result.Error,
-			"detail":  result.Detail,
-			"ts":      time.Now().UTC().Format(time.RFC3339Nano),
-		})
+		a.emitUpdateResult(repo, result)
 	}()
 }
 
@@ -650,7 +649,7 @@ func (a *Agent) handleSwitchVariant(msg transport.SwitchVariantRequest) {
 	go func() {
 		repo := strings.TrimSpace(msg.Repo)
 		if repo == "" {
-			repo = "austinkregel/compute-agent"
+			repo = officialRepo
 		}
 		tag := strings.TrimSpace(msg.Tag)
 		if tag == "" {
